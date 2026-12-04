@@ -1,5 +1,8 @@
-use r5e_verify_rs::provenance_v2::{VerifyOptions, verify_bundle_bytes};
-use serde_json::Value;
+use r5e_verify_rs::provenance_v2::{
+    VerifyOptions, canonical::encode_canonical_json, verify_bundle_bytes,
+    wasm_ffi::verify_v2_ffi_bytes,
+};
+use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
 
@@ -27,8 +30,8 @@ fn all_provenance_v2_vector_cases_match_expected_reports() {
 
     assert_eq!(
         entries.len(),
-        162,
-        "expected exactly 162 conformance vector directories"
+        64,
+        "expected exactly 64 A12 r5e.suite/cnsa2-v1 conformance vector directories"
     );
 
     let mut failures = Vec::new();
@@ -44,6 +47,12 @@ fn all_provenance_v2_vector_cases_match_expected_reports() {
         .expect("parse expected-report.json");
 
         let mut opts = VerifyOptions::default();
+        if case_meta.get("emptyBaseDefinitions") == Some(&Value::Bool(true)) {
+            opts.base_definitions = Some(
+                r5e_verify_rs::provenance_v2::BaseDefinitions::from_index_and_files(b"{}", &[])
+                    .expect("empty base definitions"),
+            );
+        }
         if let Some(tps) = case_meta.get("trustedProfiles").and_then(Value::as_array) {
             for tp in tps {
                 if let Some(s) = tp.as_str() {
@@ -78,18 +87,58 @@ fn all_provenance_v2_vector_cases_match_expected_reports() {
             .unwrap_or_else(|e| panic!("case {name}: bundle failed to read: {e}"));
         let actual_val = report.to_value();
 
-        // Verify canonical JSON round-trips to the exact report Value.
+        // Verify canonical JSON round-trips AND matches expected canonical JSON byte-for-byte.
         let canonical_str = report.to_canonical_json();
         let reparsed: Value =
             serde_json::from_str(&canonical_str).expect("canonical report must parse as JSON");
         assert_eq!(reparsed, actual_val, "case {name}: canonical round-trip");
+        let expected_canonical = encode_canonical_json(&expected_report)
+            .expect("expected-report.json must encode as canonical JSON");
 
-        if actual_val != expected_report {
+        if canonical_str.as_bytes() != expected_canonical.as_bytes()
+            || actual_val != expected_report
+        {
             failures.push(format!(
                 "=== CASE {name} MISMATCH ===\nACTUAL:\n{}\nEXPECTED:\n{}\n",
                 serde_json::to_string_pretty(&actual_val).unwrap(),
                 serde_json::to_string_pretty(&expected_report).unwrap()
             ));
+        }
+
+        // Verify WASM FFI byte entrypoint produces byte-identical canonical JSON on every standard vector.
+        if case_meta.get("emptyBaseDefinitions") != Some(&Value::Bool(true)) {
+            let mut ffi_opts = serde_json::Map::new();
+            if let Some(tps) = case_meta.get("trustedProfiles") {
+                ffi_opts.insert("trustedProfiles".into(), tps.clone());
+            }
+            if let Some(pubs) = case_meta.get("trustedPublishers") {
+                ffi_opts.insert("trustedPublishers".into(), pubs.clone());
+            }
+            if let Some(roots) = case_meta.get("trustedRoots") {
+                ffi_opts.insert("trustedRoots".into(), roots.clone());
+            }
+            if let Some(tc) = case_meta.get("trustedChain") {
+                ffi_opts.insert("trustedChain".into(), tc.clone());
+            }
+            if let Some(ms) = case_meta.get("minStartSeq") {
+                ffi_opts.insert("minStartSeq".into(), ms.clone());
+            }
+            let ffi_resp: Value = serde_json::from_slice(&verify_v2_ffi_bytes(
+                &bundle_bytes,
+                &serde_json::to_vec(&Value::Object(ffi_opts)).unwrap(),
+            ))
+            .expect("parse WASM FFI response");
+            assert_eq!(ffi_resp["ok"], json!(true), "case {name}: WASM FFI ok");
+            assert_eq!(
+                ffi_resp["exitCode"],
+                json!(report.exit_code(false)),
+                "case {name}: WASM FFI exitCode"
+            );
+            assert_eq!(
+                ffi_resp["canonicalReportJson"].as_str().unwrap().as_bytes(),
+                expected_canonical.as_bytes(),
+                "case {name}: WASM FFI canonicalReportJson byte parity"
+            );
         }
     }
 
@@ -119,24 +168,35 @@ fn r5e_api_block0_profile_is_strictly_opt_in_and_matches_canonical_report() {
     let root_key =
         "key:ed25519:sha256:aeb2f4f7d81d87ce8e9f437fa5bada43d41d7cf5badcceffdf37403ddfee53fc";
 
-    // 1. Default trust MUST remain empty (incomplete / publisher_not_trusted, exit 3).
+    // 1. Default `cnsa2-v1` verifier MUST fail closed on legacy SHA-256 Block 0 (exit 1, zero silent fallback).
     let out_default = Command::new(bin)
         .arg(&bundle_path)
         .output()
-        .expect("run recurse_verify with default trust");
-    assert_eq!(out_default.status.code(), Some(3));
+        .expect("run recurse_verify with default cnsa2-v1 profile");
+    assert_eq!(out_default.status.code(), Some(1));
     let rep_default: Value =
         serde_json::from_slice(&out_default.stdout).expect("parse default report");
-    assert_eq!(rep_default["summary"]["failed"], 0);
-    assert!(rep_default["summary"]["incomplete"].as_u64().unwrap() > 0);
-    let has_untrusted_pub = rep_default["findings"]
+    assert!(rep_default["summary"]["failed"].as_u64().unwrap() > 0);
+
+    // 1b. Explicit `--suite-profile legacy-v2-sha256` without trust pins keeps empty trust (incomplete, exit 3).
+    let out_legacy_empty = Command::new(bin)
+        .arg(&bundle_path)
+        .args(["--suite-profile", "legacy-v2-sha256"])
+        .output()
+        .expect("run recurse_verify with legacy suite profile and empty trust");
+    assert_eq!(out_legacy_empty.status.code(), Some(3));
+    let rep_legacy_empty: Value =
+        serde_json::from_slice(&out_legacy_empty.stdout).expect("parse legacy empty-trust report");
+    assert_eq!(rep_legacy_empty["summary"]["failed"], 0);
+    assert!(rep_legacy_empty["summary"]["incomplete"].as_u64().unwrap() > 0);
+    let has_untrusted_pub = rep_legacy_empty["findings"]
         .as_array()
         .unwrap()
         .iter()
         .any(|f| f["check"] == "publication" && f["code"] == "publisher_not_trusted");
     assert!(
         has_untrusted_pub,
-        "default trust must not trust r5e.io publisher without --profile r5e-api"
+        "legacy profile without --profile r5e-api must not trust r5e.io publisher"
     );
 
     // 2. Explicit `--profile r5e-api` and `--profile=r5e-api` produce 122/0/0 and exact canonical SHA-256.
@@ -192,10 +252,11 @@ fn r5e_api_block0_profile_is_strictly_opt_in_and_matches_canonical_report() {
         .unwrap();
     assert_eq!(out_dup.status.code(), Some(2));
 
-    // 5. WASM FFI `{"profile":"r5e-api"}` matches exact canonical SHA-256 while `{}` stays incomplete.
+    // 5. WASM FFI `{"profile":"r5e-api"}` matches exact canonical SHA-256 while `{}` fails closed on legacy SHA-256.
     let ffi_default: Value =
         serde_json::from_slice(&verify_v2_ffi_bytes(&bundle_bytes, b"{}")).unwrap();
     assert_eq!(ffi_default["ok"], true);
+    assert_eq!(ffi_default["sound"], false);
     assert_eq!(ffi_default["established"], false);
 
     let ffi_prof: Value = serde_json::from_slice(&verify_v2_ffi_bytes(

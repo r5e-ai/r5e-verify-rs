@@ -4,17 +4,19 @@ pub mod crypto;
 pub mod definition;
 pub mod retention;
 pub mod start;
+pub mod suite;
 pub mod wasm_ffi;
 pub mod wire_schema;
 
+use authority::RootAuthority;
 use canonical::{
-    MAX_SAFE_INT, bytes_ref_of, decode_base64, decode_hex_32, decode_strict_base64,
-    encode_canonical_json, evidence_ref_of, hex_encode, is_evidence_ref, parse_canonical_json,
-    parse_v2_integer, strict_json_parse,
+    MAX_SAFE_INT, bytes_ref_for, decode_base64, decode_strict_base64, encode_canonical_json,
+    evidence_ref_for, is_bytes_ref_for, is_evidence_ref_for, is_lower_hex_96, parse_canonical_json,
+    parse_keyid, parse_typed_ref, parse_v2_integer, strict_json_parse,
 };
 use crypto::{
-    DSSE_PAYLOAD_TYPE_V2, compute_keyid, dsse_pae, merkle_root, verify_inclusion_proof,
-    verify_signature,
+    DSSE_PAYLOAD_TYPE_V2, compute_keyid_for_suite, dsse_pae, merkle_root_for,
+    verify_inclusion_proof_for, verify_signature_for_suite,
 };
 use definition::ParsedDefinition;
 use serde::{Deserialize, Serialize};
@@ -23,7 +25,8 @@ use start::PinnedChainOutcome;
 pub use start::StartSummary;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
-use wire_schema::{WireSchemaKind, validate_wire_schema};
+pub use suite::{DigestBytes, HashAlg, SUITE_CNSA2_V1, Suite};
+use wire_schema::{WireSchemaKind, validate_wire_schema, validate_wire_schema_for_suite};
 
 pub const REPORT_FORMAT_V2: &str = "r5e.provenance-verify-report/v2";
 pub const R5E_API_CHAIN_REF: &str =
@@ -167,7 +170,7 @@ impl Report {
     }
 }
 
-/// Base definition documents loaded as raw bytes and matched by `bytes:sha256:` hash.
+/// Base definition documents loaded as raw bytes and matched by `bytes:<hash>:` digest.
 #[derive(Debug, Clone)]
 pub struct BaseDefinitions {
     index_refs: BTreeSet<String>,
@@ -186,16 +189,29 @@ impl BaseDefinitions {
             .ok_or_else(|| InputError("definitions/index.json must be an object".into()))?;
 
         let mut index_refs = BTreeSet::new();
+        let mut default_alg: Option<HashAlg> = None;
         for (kind_path, ref_val) in idx_map {
             let r = ref_val.as_str().ok_or_else(|| {
                 InputError(format!("index entry for {kind_path} must be a string"))
             })?;
+            if default_alg.is_none()
+                && let Some(("bytes", tag, _)) = parse_typed_ref(r)
+            {
+                default_alg = HashAlg::from_tag(tag);
+            }
             index_refs.insert(r.to_string());
         }
+        let fallback_alg = default_alg.unwrap_or(HashAlg::Sha384);
 
         let mut by_ref = BTreeMap::new();
         for &(kind_path, raw_bytes) in files_by_kind_path {
-            let computed = bytes_ref_of(raw_bytes);
+            let entry_alg = idx_map
+                .get(kind_path)
+                .and_then(Value::as_str)
+                .and_then(parse_typed_ref)
+                .and_then(|(_, tag, _)| HashAlg::from_tag(tag))
+                .unwrap_or(fallback_alg);
+            let computed = bytes_ref_for(raw_bytes, entry_alg);
             if let Some(expected) = idx_map.get(kind_path).and_then(Value::as_str)
                 && expected != computed
             {
@@ -211,7 +227,11 @@ impl BaseDefinitions {
 
     pub fn get_bytes(&self, schema_ref: &str) -> Option<&[u8]> {
         let bytes = self.by_ref.get(schema_ref)?;
-        if bytes_ref_of(bytes) == schema_ref {
+        let ("bytes", tag, _) = parse_typed_ref(schema_ref)? else {
+            return None;
+        };
+        let alg = HashAlg::from_tag(tag)?;
+        if bytes_ref_for(bytes, alg) == schema_ref {
             Some(bytes.as_slice())
         } else {
             None
@@ -504,6 +524,7 @@ impl PublisherTrust {
 
 #[derive(Debug, Clone, Default)]
 pub struct VerifyOptions {
+    pub suite: Suite,
     pub trusted_profiles: BTreeSet<String>,
     pub trusted_publishers: BTreeSet<String>,
     pub trusted_roots: Option<BTreeSet<String>>,
@@ -515,9 +536,16 @@ pub struct VerifyOptions {
 
 impl VerifyOptions {
     pub fn insert_installed_definition_bytes(&mut self, bytes: Vec<u8>) -> String {
-        let r = bytes_ref_of(&bytes);
-        self.installed_definitions.insert(r.clone(), bytes);
-        r
+        let r_sha384 = bytes_ref_for(&bytes, HashAlg::Sha384);
+        let r_sha256 = bytes_ref_for(&bytes, HashAlg::Sha256);
+        self.installed_definitions
+            .insert(r_sha384.clone(), bytes.clone());
+        self.installed_definitions.insert(r_sha256.clone(), bytes);
+        if self.suite.is_cnsa2_v1() {
+            r_sha384
+        } else {
+            r_sha256
+        }
     }
 
     pub fn add_trusted_publisher(&mut self, spec: impl Into<String>) -> Result<(), InputError> {
@@ -527,7 +555,7 @@ impl VerifyOptions {
         Ok(())
     }
 
-    /// Validates reader input invariants (`VERIFY-V2.md` §10 / `A6` §2.1 / `A9` §4).
+    /// Validates reader input invariants (`VERIFY-V2.md` §10 / `A6` §2.1 / `A9` §4 / `A12` §3.1).
     pub fn validate(&self) -> Result<(), InputError> {
         for pub_spec in &self.trusted_publishers {
             parse_publisher_entry(pub_spec)?;
@@ -537,12 +565,15 @@ impl VerifyOptions {
                 "trustedRoots and trustedChain are mutually exclusive".into(),
             ));
         }
+        let hash_alg = self.suite.hash_alg();
         if let Some(tc) = &self.trusted_chain
-            && !is_evidence_ref(tc)
+            && !is_evidence_ref_for(tc, hash_alg)
         {
-            return Err(InputError(
-                "trustedChain must be an evidence:sha256:<64 lowercase hex> reference".into(),
-            ));
+            return Err(InputError(format!(
+                "trustedChain must be an evidence:{}:<{} lowercase hex> reference",
+                hash_alg.tag(),
+                hash_alg.hex_len()
+            )));
         }
         if let Some(ms) = self.min_start_seq
             && !(2..=MAX_SAFE_INT as u64).contains(&ms)
@@ -652,8 +683,107 @@ fn has_matching_sealer_binding(
     })
 }
 
-/// Core pure verification entry point (`VERIFY-V2.md` §§3–9).
+fn is_es384_allowed_at_signer_position(payload_val: &Value, sig_idx: usize) -> bool {
+    let api_version = payload_val.get("apiVersion").and_then(Value::as_str);
+    let kind = payload_val.get("kind").and_then(Value::as_str);
+    let (Some(av), Some(k)) = (api_version, kind) else {
+        return false;
+    };
+    if av != "provenance.r5e.io/v2" {
+        return false;
+    }
+    match k {
+        "RootsChanged" => {
+            sig_idx == 0
+                && payload_val
+                    .get("body")
+                    .and_then(|b| b.get("authorization"))
+                    .and_then(Value::as_str)
+                    == Some("quorum")
+        }
+        "RootChangeApproval" => sig_idx == 0,
+        "Endorsement" => payload_val
+            .get("body")
+            .and_then(Value::as_object)
+            .is_some_and(|b| !b.contains_key("parent")),
+        "Revocation" => true,
+        _ => false,
+    }
+}
+
+fn is_es384_keyid_val(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_str)
+        .and_then(parse_keyid)
+        .is_some_and(|(alg, _, _)| alg == "es384")
+}
+
+fn is_es384_key_obj_val(v: Option<&Value>) -> bool {
+    v.and_then(|o| o.get("algorithm")).and_then(Value::as_str) == Some("es384")
+}
+
+/// Checks whether a record body places an `es384` key in a strictly non-root (`ml-dsa-87`-only) role.
+fn body_violates_non_root_algorithm(kind_path: &str, body: &Value) -> bool {
+    let Some(obj) = body.as_object() else {
+        return false;
+    };
+    match kind_path {
+        "provenance.r5e.io/v2/ChainStarted" => {
+            is_es384_keyid_val(obj.get("bootstrap"))
+                || is_es384_key_obj_val(obj.get("bootstrapKey"))
+                || is_es384_keyid_val(obj.get("publisher"))
+        }
+        "provenance.r5e.io/v2/Deployment" => {
+            is_es384_keyid_val(obj.get("bootstrap"))
+                || is_es384_keyid_val(obj.get("claimedBy"))
+                || obj
+                    .get("custodians")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|c| is_es384_keyid_val(c.get("key"))))
+                || obj
+                    .get("recoveryKeys")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|k| is_es384_keyid_val(Some(k))))
+        }
+        "provenance.r5e.io/v2/RootsChanged" => {
+            let recovery_signer_es384 = obj.get("authorization").and_then(Value::as_str)
+                == Some("recovery")
+                && (is_es384_keyid_val(obj.get("signer"))
+                    || is_es384_key_obj_val(obj.get("signerKey")));
+            recovery_signer_es384
+                || obj
+                    .get("custodians")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|c| is_es384_keyid_val(c.get("key"))))
+                || obj
+                    .get("recoveryKeys")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|k| is_es384_keyid_val(Some(k))))
+        }
+        "provenance.r5e.io/v2/RootChangeApproval" => {
+            is_es384_keyid_val(obj.get("custodianKey"))
+                || is_es384_key_obj_val(obj.get("custodianPublicKey"))
+        }
+        "provenance.r5e.io/v2/Endorsement" => is_es384_keyid_val(obj.get("subject")),
+        "provenance.r5e.io/v2/Badge" => {
+            is_es384_keyid_val(obj.get("subject")) || is_es384_key_obj_val(obj.get("subjectKey"))
+        }
+        "provenance.r5e.io/v2/Succession" => {
+            is_es384_keyid_val(obj.get("predecessor"))
+                || is_es384_keyid_val(obj.get("successor"))
+                || is_es384_key_obj_val(obj.get("successorKey"))
+        }
+        "provenance.r5e.io/v2/Principal" => {
+            is_es384_keyid_val(obj.get("key")) || is_es384_key_obj_val(obj.get("publicKey"))
+        }
+        "provenance.r5e.io/v2/RetentionHoldRelease" => is_es384_keyid_val(obj.get("releasedBy")),
+        _ => false,
+    }
+}
+
+/// Core pure verification entry point (`VERIFY-V2.md` §§3–9 + Amendment A12).
 pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
+    let suite = opts.suite;
+    let hash_alg = suite.hash_alg();
     let base_defs = opts
         .base_definitions
         .as_ref()
@@ -708,7 +838,7 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
                 ));
             }
             Some(raw) => {
-                if bytes_ref_of(&raw) != blob_ref {
+                if bytes_ref_for(&raw, hash_alg) != blob_ref {
                     findings.push(Finding::new(
                         2,
                         blob_ref,
@@ -764,10 +894,11 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
         }
     }
 
-    // §5. Layer 1: identity and signatures
+    // §5. Layer 1: identity, suite, and signatures
     let mut opened_records: Vec<OpenedRecord> = Vec::new();
     let mut opened_by_ref: BTreeMap<String, usize> = BTreeMap::new();
     let mut any_sig_failed_by_idx: Vec<bool> = Vec::new();
+    let mut suite_failed_by_idx: Vec<bool> = Vec::new();
 
     'records: for rec_entry in records_arr {
         let rec_ref = rec_entry["ref"].as_str().expect("export schema checked");
@@ -872,7 +1003,7 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
             }
         }
 
-        let computed_ref = evidence_ref_of(&payload_bytes);
+        let computed_ref = evidence_ref_for(&payload_bytes, hash_alg);
         if computed_ref != rec_ref {
             findings.push(Finding::new(
                 1,
@@ -887,10 +1018,122 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
 
         findings.push(Finding::new(1, rec_ref, "identity", "ok", "ok", None));
 
+        // A12 §3.1 Layer 1 `suite` check for opened `ChainStarted` records (zero legacy fallback).
+        let mut suite_failed = false;
+        if suite.is_cnsa2_v1()
+            && payload_obj.get("apiVersion").and_then(Value::as_str) == Some("provenance.r5e.io/v2")
+            && payload_obj.get("kind").and_then(Value::as_str) == Some("ChainStarted")
+        {
+            match payload_obj
+                .get("body")
+                .and_then(Value::as_object)
+                .and_then(|b| b.get("suite"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                None => {
+                    suite_failed = true;
+                    findings.push(Finding::new(
+                        1,
+                        rec_ref,
+                        "suite",
+                        "failed",
+                        "missing_suite_revision",
+                        None,
+                    ));
+                }
+                Some(declared_suite) if declared_suite != SUITE_CNSA2_V1 => {
+                    suite_failed = true;
+                    findings.push(Finding::new(
+                        1,
+                        rec_ref,
+                        "suite",
+                        "failed",
+                        "unsupported_suite_revision",
+                        Some(declared_suite.to_string()),
+                    ));
+                }
+                Some(_) => {
+                    findings.push(Finding::new(
+                        1,
+                        rec_ref,
+                        "suite",
+                        "ok",
+                        "ok",
+                        Some(SUITE_CNSA2_V1.to_string()),
+                    ));
+                }
+            }
+        }
+
         let pae_msg = dsse_pae(DSSE_PAYLOAD_TYPE_V2, &payload_bytes);
         let mut all_sigs_ok = true;
         let mut any_sig_failed = false;
-        for (sig_kid, sig_bytes) in signers.iter().zip(sig_bytes_list.iter()) {
+        for (sig_idx, (sig_kid, sig_bytes)) in signers.iter().zip(sig_bytes_list.iter()).enumerate()
+        {
+            if suite.is_cnsa2_v1() {
+                let parsed_kid = parse_keyid(sig_kid);
+                // (a) `sig.keyid` alg not in `{"ml-dsa-87", "es384"}` -> `unsupported_algorithm`
+                if let Some((kid_alg, kid_hash, kid_hex)) = parsed_kid {
+                    if !suite.is_registered_algorithm(kid_alg) {
+                        all_sigs_ok = false;
+                        any_sig_failed = true;
+                        findings.push(Finding::new(
+                            1,
+                            rec_ref,
+                            "signature",
+                            "failed",
+                            "unsupported_algorithm",
+                            Some(sig_kid.clone()),
+                        ));
+                        continue;
+                    }
+                    // (b) `es384` outside allowed root-signer positions -> `algorithm_not_allowed_for_role`
+                    if kid_alg == "es384"
+                        && !is_es384_allowed_at_signer_position(&payload_val, sig_idx)
+                    {
+                        all_sigs_ok = false;
+                        any_sig_failed = true;
+                        findings.push(Finding::new(
+                            1,
+                            rec_ref,
+                            "signature",
+                            "failed",
+                            "algorithm_not_allowed_for_role",
+                            Some(sig_kid.clone()),
+                        ));
+                        continue;
+                    }
+                    // (c) `sig.keyid` hash != `sha384` or hex len != 96 -> `key_mismatch`
+                    if kid_hash != "sha384" || !is_lower_hex_96(kid_hex) {
+                        all_sigs_ok = false;
+                        any_sig_failed = true;
+                        findings.push(Finding::new(
+                            1,
+                            rec_ref,
+                            "signature",
+                            "failed",
+                            "key_mismatch",
+                            Some(sig_kid.clone()),
+                        ));
+                        continue;
+                    }
+                } else {
+                    all_sigs_ok = false;
+                    any_sig_failed = true;
+                    findings.push(Finding::new(
+                        1,
+                        rec_ref,
+                        "signature",
+                        "failed",
+                        "key_mismatch",
+                        Some(sig_kid.clone()),
+                    ));
+                    continue;
+                }
+            }
+
+            // (d) missing key
             match available_keys.get(sig_kid) {
                 None => {
                     all_sigs_ok = false;
@@ -904,9 +1147,23 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
                     ));
                 }
                 Some(akey) => {
-                    if compute_keyid(&akey.algorithm, &akey.bytes).as_deref()
+                    // (e) `akey.algorithm` not in suite algorithms
+                    if suite.is_cnsa2_v1() && !suite.is_registered_algorithm(&akey.algorithm) {
+                        all_sigs_ok = false;
+                        any_sig_failed = true;
+                        findings.push(Finding::new(
+                            1,
+                            rec_ref,
+                            "signature",
+                            "failed",
+                            "unsupported_algorithm",
+                            Some(sig_kid.clone()),
+                        ));
+                    } else if compute_keyid_for_suite(&akey.algorithm, &akey.bytes, suite)
+                        .as_deref()
                         != Some(sig_kid.as_str())
                     {
+                        // (f) keyid derivation mismatch / inadmissible pk
                         all_sigs_ok = false;
                         any_sig_failed = true;
                         findings.push(Finding::new(
@@ -917,7 +1174,14 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
                             "key_mismatch",
                             Some(sig_kid.clone()),
                         ));
-                    } else if !verify_signature(&akey.algorithm, &akey.bytes, sig_bytes, &pae_msg) {
+                    } else if !verify_signature_for_suite(
+                        &akey.algorithm,
+                        &akey.bytes,
+                        sig_bytes,
+                        &pae_msg,
+                        suite,
+                    ) {
+                        // (g) cryptographic verification failure
                         all_sigs_ok = false;
                         any_sig_failed = true;
                         findings.push(Finding::new(
@@ -929,6 +1193,7 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
                             Some(sig_kid.clone()),
                         ));
                     } else {
+                        // (h) ok
                         findings.push(Finding::new(
                             1,
                             rec_ref,
@@ -945,6 +1210,7 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
         let idx = opened_records.len();
         opened_by_ref.insert(rec_ref.to_string(), idx);
         any_sig_failed_by_idx.push(any_sig_failed);
+        suite_failed_by_idx.push(suite_failed);
         opened_records.push(OpenedRecord {
             rec_ref: rec_ref.to_string(),
             payload: payload_val,
@@ -1000,7 +1266,7 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
     let mut multi_sig_mismatch_by_idx: Vec<bool> = Vec::with_capacity(opened_records.len());
     for rec in &opened_records {
         // §6.1 & §6.2: `body` finding
-        let body_finding = check_record_body(rec, base_defs, opts, &valid_blobs);
+        let body_finding = check_record_body(rec, base_defs, opts, &valid_blobs, suite);
         body_result_by_idx.push(body_finding.result.clone());
         findings.push(body_finding);
         multi_sig_mismatch_by_idx.push(has_multi_signer_count_mismatch(
@@ -1008,6 +1274,7 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
             base_defs,
             opts,
             &valid_blobs,
+            hash_alg,
         ));
     }
 
@@ -1041,6 +1308,7 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
             &valid_blobs,
             &opts.trusted_profiles,
             emit_profile_authority,
+            suite,
             &mut findings,
         );
         profile_bounds_ok_by_idx[rec_idx] = bounds_ok;
@@ -1212,8 +1480,13 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
         }
 
         // Epoch finding (§7) and predecessor seal_chain check (§7a / A9 §3)
-        let (epoch_finding, covered_events_opt) =
-            check_seal_epoch(seal_rec, &valid_blobs, &opened_records, &opened_by_ref);
+        let (epoch_finding, covered_events_opt) = check_seal_epoch(
+            seal_rec,
+            &valid_blobs,
+            &opened_records,
+            &opened_by_ref,
+            suite,
+        );
         if epoch_finding.result == "failed" {
             disqualified_coverage_seals.insert(seal_ref.to_string());
         }
@@ -1351,17 +1624,13 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
         let root_digest_opt = seal_body
             .get("root")
             .and_then(Value::as_str)
-            .and_then(|s| s.strip_prefix("sha256:"))
-            .and_then(decode_hex_32);
-        let leaf_digest_opt = rec_ref
-            .strip_prefix("evidence:sha256:")
-            .and_then(decode_hex_32);
-        let siblings_opt: Option<Vec<[u8; 32]>> = siblings_arr
+            .and_then(|s| DigestBytes::parse_tagged(s, hash_alg));
+        let leaf_digest_opt = DigestBytes::parse_ref_digest(rec_ref, "evidence", hash_alg);
+        let siblings_opt: Option<Vec<DigestBytes>> = siblings_arr
             .iter()
             .map(|sv| {
                 sv.as_str()
-                    .and_then(|s| s.strip_prefix("sha256:"))
-                    .and_then(decode_hex_32)
+                    .and_then(|s| DigestBytes::parse_tagged(s, hash_alg))
             })
             .collect();
 
@@ -1372,7 +1641,7 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
                     && tree_size_i128 >= 1
                     && let Ok(tree_size) = u64::try_from(tree_size_i128)
                 {
-                    verify_inclusion_proof(
+                    verify_inclusion_proof_for(
                         &leaf_digest,
                         index as u64,
                         tree_size,
@@ -1413,18 +1682,53 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
         }
     }
 
-    // §6.3b: Deployment start, root changes, and chain pinning (Amendment A6 Slice 1 & Slice 2).
+    // Layer 3: Cross-suite citations on `Checkpoint` records (`A12` §5).
+    if suite.is_cnsa2_v1() {
+        for (idx, rec) in opened_records.iter().enumerate() {
+            if rec.kind_path().as_deref() != Some("provenance.r5e.io/v2/Checkpoint")
+                || body_result_by_idx[idx] != "ok"
+            {
+                continue;
+            }
+            if let Some(citations) = rec
+                .payload
+                .get("body")
+                .and_then(|b| b.get("crossSuiteCitations"))
+                .and_then(Value::as_array)
+            {
+                for entry in citations {
+                    if let (Some(chain), Some(root)) = (
+                        entry.get("chain").and_then(Value::as_str),
+                        entry.get("root").and_then(Value::as_str),
+                    ) {
+                        findings.push(Finding::new(
+                            3,
+                            &rec.rec_ref,
+                            "cross_suite_citation",
+                            "incomplete",
+                            "cross_suite_membership_unchecked",
+                            Some(format!("chain:{chain}/{root}")),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // §6.3b: Deployment start, root changes, and chain pinning (Amendment A6 Slice 1 & Slice 2 + A12).
     let start_eval = start::evaluate_start(
         &opened_records,
         &opened_by_ref,
         &any_sig_failed_by_idx,
+        &suite_failed_by_idx,
         &body_result_by_idx,
         &seal_covered_records,
         opts,
+        suite,
     );
     findings.extend(start_eval.findings);
 
-    // §6.3a / §6.3b / A7 §3: Authority from trusted roots (A5) or pinned chain (A6).
+    // §6.3a / §6.3b / A7 §3 / A12 §4: Authority from trusted roots (A5) or pinned chain (A6/A12).
     let a5_qualifying_seal_refs = if opts.trusted_roots.is_some() {
         authority::compute_authority_findings(
             &opened_records,
@@ -1433,21 +1737,21 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
             &body_result_by_idx,
             &multi_sig_mismatch_by_idx,
             &seal_covered_records,
-            &start_eval.trusted_roots_tenures,
+            &start_eval.trusted_roots_authority,
             &mut authority_ok_by_idx,
             &mut findings,
         )
     } else {
         match start_eval.pinned_outcome {
             PinnedChainOutcome::NotPinned => BTreeSet::new(),
-            PinnedChainOutcome::Established(tenures) => authority::compute_authority_findings(
+            PinnedChainOutcome::Established(root_auth) => authority::compute_authority_findings(
                 &opened_records,
                 &opened_by_ref,
                 &any_sig_failed_by_idx,
                 &body_result_by_idx,
                 &multi_sig_mismatch_by_idx,
                 &seal_covered_records,
-                &tenures,
+                &root_auth,
                 &mut authority_ok_by_idx,
                 &mut findings,
             ),
@@ -1461,17 +1765,20 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
                 }
                 BTreeSet::new()
             }
-            PinnedChainOutcome::Failed => authority::compute_authority_findings(
-                &opened_records,
-                &opened_by_ref,
-                &any_sig_failed_by_idx,
-                &body_result_by_idx,
-                &multi_sig_mismatch_by_idx,
-                &seal_covered_records,
-                &[],
-                &mut authority_ok_by_idx,
-                &mut findings,
-            ),
+            PinnedChainOutcome::Failed => {
+                let empty_auth = RootAuthority::empty_for_suite(suite);
+                authority::compute_authority_findings(
+                    &opened_records,
+                    &opened_by_ref,
+                    &any_sig_failed_by_idx,
+                    &body_result_by_idx,
+                    &multi_sig_mismatch_by_idx,
+                    &seal_covered_records,
+                    &empty_auth,
+                    &mut authority_ok_by_idx,
+                    &mut findings,
+                )
+            }
         }
     };
 
@@ -1489,6 +1796,7 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
         &sealer_ok_seal_refs,
         &a5_qualifying_seal_refs,
         opts,
+        suite,
         &mut findings,
     );
 
@@ -1500,11 +1808,14 @@ fn has_multi_signer_count_mismatch(
     base_defs: &BaseDefinitions,
     opts: &VerifyOptions,
     valid_blobs: &BTreeMap<String, Vec<u8>>,
+    hash_alg: HashAlg,
 ) -> bool {
     let Some(schema_ref) = rec.payload.get("schemaRef").and_then(Value::as_str) else {
         return false;
     };
-    let Some(def_bytes) = obtain_definition_bytes(schema_ref, base_defs, opts, valid_blobs) else {
+    let Some(def_bytes) =
+        obtain_definition_bytes(schema_ref, base_defs, opts, valid_blobs, hash_alg)
+    else {
         return false;
     };
     let Some(parsed_def) = ParsedDefinition::parse(def_bytes) else {
@@ -1518,17 +1829,21 @@ fn obtain_definition_bytes<'a>(
     base_defs: &'a BaseDefinitions,
     opts: &'a VerifyOptions,
     valid_blobs: &'a BTreeMap<String, Vec<u8>>,
+    hash_alg: HashAlg,
 ) -> Option<&'a [u8]> {
+    if !is_bytes_ref_for(schema_ref, hash_alg) {
+        return None;
+    }
     if let Some(b) = base_defs.get_bytes(schema_ref) {
         return Some(b);
     }
     if let Some(b) = opts.installed_definitions.get(schema_ref)
-        && bytes_ref_of(b) == schema_ref
+        && bytes_ref_for(b, hash_alg) == schema_ref
     {
         return Some(b.as_slice());
     }
     if let Some(b) = valid_blobs.get(schema_ref)
-        && bytes_ref_of(b) == schema_ref
+        && bytes_ref_for(b, hash_alg) == schema_ref
     {
         return Some(b.as_slice());
     }
@@ -1540,12 +1855,13 @@ fn check_record_body(
     base_defs: &BaseDefinitions,
     opts: &VerifyOptions,
     valid_blobs: &BTreeMap<String, Vec<u8>>,
+    suite: Suite,
 ) -> Finding {
-    // 1. Validate against `schemas/evidence-envelope.schema.json`.
-    // Note: in `evidence-envelope.schema.json`, `causes` has `uniqueItems: true`;
-    // wait — check if duplicate `causes` should fail step 1 (`envelope_does_not_match_schema`)
-    // or step 2 (`causes_not_sorted_and_unique`)! Step 1 literally runs `evidence-envelope.schema.json` first.
-    if !validate_wire_schema(WireSchemaKind::EvidenceEnvelope, &rec.payload) {
+    let hash_alg = suite.hash_alg();
+
+    // 1. Validate against `schemas/evidence-envelope.schema.json` (suite hash enforced).
+    if !validate_wire_schema_for_suite(WireSchemaKind::EvidenceEnvelope, &rec.payload, Some(suite))
+    {
         return Finding::new(
             2,
             &rec.rec_ref,
@@ -1602,7 +1918,9 @@ fn check_record_body(
         .expect("evidence-envelope schema");
     let kind_path = rec.kind_path().expect("evidence-envelope schema");
 
-    let Some(def_bytes) = obtain_definition_bytes(schema_ref, base_defs, opts, valid_blobs) else {
+    let Some(def_bytes) =
+        obtain_definition_bytes(schema_ref, base_defs, opts, valid_blobs, hash_alg)
+    else {
         return Finding::new(
             2,
             &rec.rec_ref,
@@ -1635,7 +1953,23 @@ fn check_record_body(
         );
     }
 
-    if rec.signers.len() != parsed_def.signatures {
+    // §6.2 step 4 / A12 §4.2: under `cnsa2-v1`, parentless `Endorsement` (`L0`) and `Revocation`
+    // admit `1..=16` signatures (enforced by R1 quorum in Layer 2 `authority`); delegated
+    // `Endorsement` and all other kinds require exact `parsed_def.signatures`.
+    let allows_quorum_multi_sig = suite.is_cnsa2_v1()
+        && ((kind_path == "provenance.r5e.io/v2/Endorsement"
+            && rec
+                .payload
+                .get("body")
+                .and_then(Value::as_object)
+                .is_some_and(|b| !b.contains_key("parent")))
+            || kind_path == "provenance.r5e.io/v2/Revocation");
+    let sig_count_ok = if allows_quorum_multi_sig {
+        (1..=16).contains(&rec.signers.len())
+    } else {
+        rec.signers.len() == parsed_def.signatures
+    };
+    if !sig_count_ok {
         return Finding::new(
             2,
             &rec.rec_ref,
@@ -1646,7 +1980,7 @@ fn check_record_body(
         );
     }
 
-    if !parsed_def.validate_body(&rec.payload["body"], &rec.signers) {
+    if !parsed_def.validate_body_for_suite(&rec.payload["body"], &rec.signers, suite) {
         return Finding::new(
             2,
             &rec.rec_ref,
@@ -1674,6 +2008,18 @@ fn check_record_body(
             "body",
             "failed",
             "session_differs_from_body",
+            None,
+        );
+    }
+
+    // 5. A12 §4.1 role-based algorithm check on non-root body key fields (`ml-dsa-87` only).
+    if suite.is_cnsa2_v1() && body_violates_non_root_algorithm(&kind_path, &rec.payload["body"]) {
+        return Finding::new(
+            2,
+            &rec.rec_ref,
+            "body",
+            "failed",
+            "algorithm_not_allowed_for_role",
             None,
         );
     }
@@ -1782,6 +2128,7 @@ fn check_record_profile(
     valid_blobs: &BTreeMap<String, Vec<u8>>,
     trusted_profiles: &BTreeSet<String>,
     emit_profile_authority: bool,
+    suite: Suite,
     findings: &mut Vec<Finding>,
 ) -> (bool, bool) {
     let profile_ref_opt = rec.payload.get("profileRef").and_then(Value::as_str);
@@ -1798,9 +2145,10 @@ fn check_record_profile(
     };
 
     let pref_str = profile_ref_opt.unwrap().to_string();
-    let Some(prof_val) = parse_canonical_json(profile_bytes)
-        .filter(|pv| pv.is_object() && validate_wire_schema(WireSchemaKind::CaptureProfile, pv))
-    else {
+    let Some(prof_val) = parse_canonical_json(profile_bytes).filter(|pv| {
+        pv.is_object()
+            && validate_wire_schema_for_suite(WireSchemaKind::CaptureProfile, pv, Some(suite))
+    }) else {
         findings.push(Finding::new(
             2,
             &rec.rec_ref,
@@ -1906,7 +2254,9 @@ fn check_seal_epoch(
     valid_blobs: &BTreeMap<String, Vec<u8>>,
     opened_records: &[OpenedRecord],
     opened_by_ref: &BTreeMap<String, usize>,
+    suite: Suite,
 ) -> (Finding, Option<Vec<String>>) {
+    let hash_alg = suite.hash_alg();
     let seal_ref = &seal_rec.rec_ref;
     let seal_body = seal_rec.payload.get("body").unwrap_or(&json!(null));
     let manifest_ref_opt = seal_body.get("manifestRef").and_then(Value::as_str);
@@ -1926,9 +2276,9 @@ fn check_seal_epoch(
     };
 
     let mref_str = manifest_ref_opt.unwrap().to_string();
-    let Some(manifest_val) = parse_canonical_json(manifest_bytes)
-        .filter(|mv| validate_wire_schema(WireSchemaKind::EpochManifest, mv))
-    else {
+    let Some(manifest_val) = parse_canonical_json(manifest_bytes).filter(|mv| {
+        validate_wire_schema_for_suite(WireSchemaKind::EpochManifest, mv, Some(suite))
+    }) else {
         return (
             Finding::new(
                 3,
@@ -1977,7 +2327,7 @@ fn check_seal_epoch(
     }
 
     let manifest_hash_matches = encode_canonical_json(&manifest_val)
-        .is_some_and(|enc| bytes_ref_of(enc.as_bytes()) == mref_str);
+        .is_some_and(|enc| bytes_ref_for(enc.as_bytes(), hash_alg) == mref_str);
     if !manifest_hash_matches {
         return (
             Finding::new(3, seal_ref, "epoch", "failed", "epoch_manifest_ref", None),
@@ -2000,10 +2350,10 @@ fn check_seal_epoch(
         );
     }
 
-    let mut leaf_digests: Vec<[u8; 32]> = Vec::with_capacity(events_arr.len());
+    let mut leaf_digests: Vec<DigestBytes> = Vec::with_capacity(events_arr.len());
     for ev in events_arr {
         let er = ev.as_str().expect("epoch-manifest schema");
-        let Some(d) = er.strip_prefix("evidence:sha256:").and_then(decode_hex_32) else {
+        let Some(d) = DigestBytes::parse_ref_digest(er, "evidence", hash_alg) else {
             return (
                 Finding::new(3, seal_ref, "epoch", "failed", "epoch_root", None),
                 None,
@@ -2011,7 +2361,7 @@ fn check_seal_epoch(
         };
         leaf_digests.push(d);
     }
-    let computed_root = format!("sha256:{}", hex_encode(&merkle_root(&leaf_digests)));
+    let computed_root = merkle_root_for(hash_alg, &leaf_digests).to_tagged();
     if seal_body.get("root").and_then(Value::as_str) != Some(computed_root.as_str()) {
         return (
             Finding::new(3, seal_ref, "epoch", "failed", "epoch_root", None),

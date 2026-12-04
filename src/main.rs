@@ -5,12 +5,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "usage: recurse_verify [provenance] PATH_TO_BUNDLE.json\n                                     [--profile r5e-api]\n                                     [--trusted-profile REF]...\n                                     [--trusted-publisher KEYID[=DOMAINS] | --publisher KEYID[=DOMAINS]]...\n                                     [--trusted-root KEYID | --root KEYID]...\n                                     [--trusted-chain REF | --chain REF]\n                                     [--min-start-seq N]\n                                     [--establish-authority]\n                                     [--definitions-dir DIR]...\n                                     [--installed-definition PATH]...\n                                     [--report FILE]\n                                     [--allow-incomplete]";
+const USAGE: &str = "usage: recurse_verify [provenance] PATH_TO_BUNDLE.json\n                                     [--profile r5e-api]\n                                     [--suite-profile cnsa2-v1|legacy-v2-sha256]\n                                     [--trusted-profile REF]...\n                                     [--trusted-publisher KEYID[=DOMAINS] | --publisher KEYID[=DOMAINS]]...\n                                     [--trusted-root KEYID | --root KEYID]...\n                                     [--trusted-chain REF | --chain REF]\n                                     [--min-start-seq N]\n                                     [--establish-authority]\n                                     [--definitions-dir DIR]...\n                                     [--installed-definition PATH]...\n                                     [--report FILE]\n                                     [--allow-incomplete]";
 
 #[derive(Debug, PartialEq, Eq)]
 struct ParsedCliArgs {
     bundle_path: String,
     profiles: Vec<String>,
+    suite_profiles: Vec<String>,
     trusted_profiles: Vec<String>,
     trusted_publishers: Vec<String>,
     trusted_roots: Vec<String>,
@@ -25,6 +26,7 @@ struct ParsedCliArgs {
 
 fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
     let mut profiles = vec![];
+    let mut suite_profiles = vec![];
     let mut trusted_profiles = vec![];
     let mut trusted_publishers = vec![];
     let mut trusted_roots = vec![];
@@ -39,6 +41,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
 
     let v2_flags = [
         "--profile",
+        "--suite-profile",
         "--trusted-profile",
         "--trusted-publisher",
         "--publisher",
@@ -75,6 +78,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
                 let val = eq_val.to_string();
                 match flag {
                     "--profile" => profiles.push(val),
+                    "--suite-profile" => suite_profiles.push(val),
                     "--trusted-profile" => trusted_profiles.push(val),
                     "--trusted-publisher" | "--publisher" => trusted_publishers.push(val),
                     "--trusted-root" | "--root" => trusted_roots.push(val),
@@ -88,13 +92,17 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
                 i += 1;
                 continue;
             }
-            if !v2_flags.contains(&a.as_str()) || i + 1 >= args.len() || args[i + 1].starts_with("--") {
+            if !v2_flags.contains(&a.as_str())
+                || i + 1 >= args.len()
+                || args[i + 1].starts_with("--")
+            {
                 return Err(USAGE.into());
             }
             i += 1;
             let val = args[i].clone();
             match a.as_str() {
                 "--profile" => profiles.push(val),
+                "--suite-profile" => suite_profiles.push(val),
                 "--trusted-profile" => trusted_profiles.push(val),
                 "--trusted-publisher" | "--publisher" => trusted_publishers.push(val),
                 "--trusted-root" | "--root" => trusted_roots.push(val),
@@ -121,6 +129,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
     Ok(ParsedCliArgs {
         bundle_path: pos.remove(0),
         profiles,
+        suite_profiles,
         trusted_profiles,
         trusted_publishers,
         trusted_roots,
@@ -206,6 +215,7 @@ fn run_provenance_v2(parsed: ParsedCliArgs) -> Result<i32, String> {
     let ParsedCliArgs {
         bundle_path,
         profiles,
+        suite_profiles,
         trusted_profiles,
         mut trusted_publishers,
         trusted_roots,
@@ -226,16 +236,35 @@ fn run_provenance_v2(parsed: ParsedCliArgs) -> Result<i32, String> {
     if profiles.len() > 1 {
         return Err("--profile may be given at most once".into());
     }
+    if suite_profiles.len() > 1 {
+        return Err("--suite-profile may be given at most once".into());
+    }
+    let mut v2_opts = r5e_verify_rs::provenance_v2::VerifyOptions::default();
+    if let Some(sp) = suite_profiles.into_iter().next() {
+        match sp.as_str() {
+            "cnsa2-v1" | "r5e.suite/cnsa2-v1" => {
+                v2_opts.suite = r5e_verify_rs::provenance_v2::Suite::Cnsa2V1;
+            }
+            "legacy-v2-sha256" => {
+                v2_opts.suite = r5e_verify_rs::provenance_v2::Suite::LegacyV2Sha256;
+            }
+            other => {
+                return Err(format!(
+                    "unknown --suite-profile '{other}' (supported: cnsa2-v1, legacy-v2-sha256)"
+                ));
+            }
+        }
+    }
     if let Some(prof) = profiles.into_iter().next() {
         if prof != "r5e-api" {
             return Err(format!("unknown --profile '{prof}' (supported: r5e-api)"));
         }
+        v2_opts.suite = r5e_verify_rs::provenance_v2::Suite::LegacyV2Sha256;
         if trusted_roots.is_empty() {
             trusted_chains.push(r5e_verify_rs::provenance_v2::R5E_API_CHAIN_REF.to_string());
         }
         trusted_publishers.push(r5e_verify_rs::provenance_v2::R5E_API_PUBLISHER_PIN.to_string());
     }
-    let mut v2_opts = r5e_verify_rs::provenance_v2::VerifyOptions::default();
     for p in trusted_profiles {
         if p.is_empty() {
             return Err("--trusted-profile needs a reference".into());
@@ -265,7 +294,7 @@ fn run_provenance_v2(parsed: ParsedCliArgs) -> Result<i32, String> {
     }
     if let Some(tc) = trusted_chains.into_iter().next() {
         if tc.is_empty() {
-            return Err("--trusted-chain needs an evidence:sha256: reference".into());
+            return Err("--trusted-chain needs an evidence reference".into());
         }
         v2_opts.trusted_chain = Some(tc);
     }

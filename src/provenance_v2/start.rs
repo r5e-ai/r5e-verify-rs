@@ -1,5 +1,6 @@
-use super::authority::{self, RootTenure};
-use super::canonical::{UtcInstant, parse_rfc3339_instant, parse_v2_integer};
+use super::authority::{self, RootAuthority, RootRevision, RootTenure};
+use super::canonical::{UtcInstant, parse_keyid, parse_rfc3339_instant, parse_v2_integer};
+use super::suite::Suite;
 use super::{Finding, OpenedRecord, PublisherTrust, VerifyOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,7 +32,7 @@ pub struct StartSummary {
 #[derive(Debug, Clone)]
 pub(crate) enum PinnedChainOutcome {
     NotPinned,
-    Established(Vec<RootTenure>),
+    Established(RootAuthority),
     Incomplete,
     Failed,
 }
@@ -40,7 +41,7 @@ pub(crate) struct StartEvaluation {
     pub(crate) findings: Vec<Finding>,
     pub(crate) report_start: Option<StartSummary>,
     pub(crate) pinned_outcome: PinnedChainOutcome,
-    pub(crate) trusted_roots_tenures: Vec<RootTenure>,
+    pub(crate) trusted_roots_authority: RootAuthority,
 }
 
 #[derive(Debug, Clone)]
@@ -213,10 +214,19 @@ pub(crate) fn check_chain_started_publication(
     ))
 }
 
-/// Tightened terms check (`A6` Slice 2 §3.2 clauses 1–6) shared by `Deployment` (Row 11)
-/// and `RootsChanged` (Row 20).
-fn terms_hold(body: &Value, roots: &[Value], threshold: i64, claimed_by: Option<&str>) -> bool {
+/// Tightened terms check (`A6` Slice 2 §3.2 clauses 1–6 + `A12` §4.1.2 envelope cap)
+/// shared by `Deployment` (Row 11) and `RootsChanged` (Row 20).
+fn terms_hold(
+    body: &Value,
+    roots: &[Value],
+    threshold: i64,
+    claimed_by: Option<&str>,
+    suite: Suite,
+) -> bool {
     if roots.is_empty() || threshold < 1 || (threshold as usize) > roots.len() {
+        return false;
+    }
+    if suite.is_cnsa2_v1() && threshold > 16 {
         return false;
     }
 
@@ -286,6 +296,36 @@ fn terms_hold(body: &Value, roots: &[Value], threshold: i64, claimed_by: Option<
     true
 }
 
+fn count_es384_roots(roots: &[Value]) -> i64 {
+    roots
+        .iter()
+        .filter(|r| {
+            r.get("publicKey")
+                .and_then(|pk| pk.get("algorithm"))
+                .and_then(Value::as_str)
+                == Some("es384")
+        })
+        .count() as i64
+}
+
+fn signers_satisfy_prior_root_quorum(
+    signers: &[String],
+    t_roots: &BTreeSet<&str>,
+    t_threshold: usize,
+    suite: Suite,
+) -> bool {
+    if suite.is_cnsa2_v1() {
+        let distinct: BTreeSet<&str> = signers.iter().map(String::as_str).collect();
+        !signers.is_empty()
+            && signers.iter().all(|s| t_roots.contains(s.as_str()))
+            && distinct.len() >= t_threshold
+    } else {
+        signers
+            .first()
+            .is_some_and(|s| t_roots.contains(s.as_str()))
+    }
+}
+
 fn count_veto_free_quorum(ok_approvals: &[OkApprovalInfo]) -> usize {
     let mut pairs_by_root: BTreeMap<&str, BTreeSet<(&str, &str)>> = BTreeMap::new();
     let mut roots_by_custodian: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -333,6 +373,7 @@ fn evaluate_off_stream_approval(
     seal_covered_records: &BTreeMap<String, BTreeSet<String>>,
     agent_principal_keys: &BTreeSet<&str>,
     start_finding_by_idx: &BTreeMap<usize, Finding>,
+    suite: Suite,
 ) -> (Finding, Option<(String, OkApprovalInfo)>) {
     let a_rec = &opened_records[a_idx];
 
@@ -580,6 +621,11 @@ fn evaluate_off_stream_approval(
 
     // Prior terms `T = P.body` (`P`'s `body` is guaranteed `"ok"` after Rows A8 & A9).
     let t_body = p_rec.payload.get("body").expect("P.body is ok");
+    let t_threshold = t_body
+        .get("threshold")
+        .and_then(parse_v2_integer)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(1);
     let t_roots: BTreeSet<&str> = t_body
         .get("roots")
         .and_then(Value::as_array)
@@ -674,9 +720,12 @@ fn evaluate_off_stream_approval(
             body_result_by_idx,
             seal_covered_records,
             &prior_roots_owned,
+            t_threshold,
+            suite,
         );
 
-        // Collect refs revoked at or before `R.capturedAt` by an entitled root in `T.roots[*].key`.
+        // Collect refs revoked at or before `R.capturedAt` by entitled root(s) in `T.roots[*].key`
+        // (under `cnsa2-v1`, requires `T.threshold` distinct roots in `T.roots`).
         let mut revoked_by_root_by_r: BTreeSet<&str> = BTreeSet::new();
         for (v_idx, v_rec) in opened_records.iter().enumerate() {
             if v_rec.kind_path().as_deref() != Some(KIND_REVOCATION)
@@ -685,7 +734,7 @@ fn evaluate_off_stream_approval(
             {
                 continue;
             }
-            if !t_roots.contains(v_rec.signers[0].as_str()) {
+            if !signers_satisfy_prior_root_quorum(&v_rec.signers, &t_roots, t_threshold, suite) {
                 continue;
             }
             let Some(v_cap) = v_rec
@@ -718,7 +767,9 @@ fn evaluate_off_stream_approval(
                 continue;
             }
             let e_issuer = e_rec.signers[0].as_str();
-            if !t_roots.contains(e_issuer) || e_issuer == a_custodian_key {
+            if !signers_satisfy_prior_root_quorum(&e_rec.signers, &t_roots, t_threshold, suite)
+                || e_issuer == a_custodian_key
+            {
                 continue;
             }
             if revoked_by_root_by_r.contains(e_rec.rec_ref.as_str()) {
@@ -844,11 +895,13 @@ fn evaluate_record_on_start_stream(
     candidate_streams: &BTreeSet<String>,
     opened_records: &[OpenedRecord],
     any_sig_failed_by_idx: &[bool],
+    suite_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
     start_finding_by_idx: &BTreeMap<usize, Finding>,
     spent_recovery_keys: &mut BTreeSet<String>,
     ok_approvals_for_rec: &[OkApprovalInfo],
     opts: &VerifyOptions,
+    suite: Suite,
 ) -> Finding {
     let rec = &opened_records[rec_idx];
 
@@ -919,8 +972,12 @@ fn evaluate_record_on_start_stream(
         );
     }
 
-    // Row 5: `R`'s `body` finding is `failed` or any `signature` finding of `R` is `failed`.
-    if body_result_by_idx[rec_idx] == "failed" || any_sig_failed_by_idx[rec_idx] {
+    // Row 5: `R`'s `body` finding is `failed`, any `signature` finding of `R` is `failed`,
+    // or (`A12`) `R`'s `suite` finding is `failed`.
+    if body_result_by_idx[rec_idx] == "failed"
+        || any_sig_failed_by_idx[rec_idx]
+        || suite_failed_by_idx[rec_idx]
+    {
         return Finding::new(
             2,
             &rec.rec_ref,
@@ -1063,14 +1120,26 @@ fn evaluate_record_on_start_stream(
             );
         }
 
-        // Row 11 (`Deployment`): Tightened deployment terms (§3.2).
-        if !terms_hold(body, roots, threshold, Some(claimed_by)) {
+        // Row 11 (`Deployment`): Tightened deployment terms (§3.2 + A12 §4.1.2).
+        if !terms_hold(body, roots, threshold, Some(claimed_by), suite) {
             return Finding::new(
                 2,
                 &rec.rec_ref,
                 "start",
                 "failed",
                 "invalid_deployment_terms",
+                None,
+            );
+        }
+
+        // A12 §4.1.2 PQ Root Quorum Invariant: `count(es384 roots) < threshold`.
+        if suite.is_cnsa2_v1() && count_es384_roots(roots) >= threshold {
+            return Finding::new(
+                2,
+                &rec.rec_ref,
+                "start",
+                "failed",
+                "insufficient_pq_root_quorum",
                 None,
             );
         }
@@ -1232,14 +1301,27 @@ fn evaluate_record_on_start_stream(
         spent_recovery_keys.insert(signer.to_string());
     }
 
-    // Row 20 (`RootsChanged`): `R.body` violates §3.2 terms rules.
-    if !terms_hold(body, roots, threshold, None) {
+    // Row 20 (`RootsChanged`): `R.body` violates §3.2 / A12 §4.1.2 terms rules.
+    if !terms_hold(body, roots, threshold, None, suite) {
         return Finding::new(
             2,
             &rec.rec_ref,
             "start",
             "failed",
             "invalid_deployment_terms",
+            None,
+        );
+    }
+
+    // A12 §4.1.2 PQ Root Quorum Invariant (governs BOTH `quorum` AND `recovery` paths):
+    // `count(es384 roots) < threshold`.
+    if suite.is_cnsa2_v1() && count_es384_roots(roots) >= threshold {
+        return Finding::new(
+            2,
+            &rec.rec_ref,
+            "start",
+            "failed",
+            "insufficient_pq_root_quorum",
             None,
         );
     }
@@ -1508,6 +1590,120 @@ fn evaluate_record_on_start_stream(
     )
 }
 
+fn extract_record_roots_threshold_and_time(
+    rec: &OpenedRecord,
+) -> Option<(BTreeSet<String>, usize, UtcInstant)> {
+    let cap_str = rec.payload.get("capturedAt")?.as_str()?;
+    let cap = parse_rfc3339_instant(cap_str, None, false)?;
+    let body = rec.payload.get("body")?;
+    let roots_arr = body.get("roots")?.as_array()?;
+    let threshold = usize::try_from(body.get("threshold").and_then(parse_v2_integer)?).ok()?;
+    let mut keys = BTreeSet::new();
+    for item in roots_arr {
+        keys.insert(item.get("key")?.as_str()?.to_string());
+    }
+    Some((keys, threshold, cap))
+}
+
+fn synthetic_revisions_for_pinned_roots(pinned_roots: &BTreeSet<String>) -> Vec<RootRevision> {
+    if pinned_roots.is_empty() {
+        return Vec::new();
+    }
+    let n_es384 = pinned_roots
+        .iter()
+        .filter(|k| parse_keyid(k).is_some_and(|(alg, _, _)| alg == "es384"))
+        .count();
+    if n_es384 == pinned_roots.len() {
+        // Pure `es384` roots never authorize under `cnsa2-v1`.
+        return Vec::new();
+    }
+    let threshold = if n_es384 == 0 { 1 } else { n_es384 + 1 };
+    vec![RootRevision {
+        state_ref: None,
+        roots: pinned_roots.clone(),
+        threshold,
+        admitted_at: None,
+        superseded_by: None,
+    }]
+}
+
+/// Builds `A12` §4.1.3 authenticated root-set revisions `R_i` across a contiguous prefix `S_2 .. S_m`.
+fn build_revisions_from_start_records(
+    seq_indices: &[usize],
+    opened_records: &[OpenedRecord],
+    pinned_filter: Option<&BTreeSet<String>>,
+) -> Vec<RootRevision> {
+    let mut states: Vec<(String, BTreeSet<String>, usize, UtcInstant)> = Vec::new();
+    let mut seen_pinned: BTreeSet<String> = BTreeSet::new();
+
+    for &rec_idx in seq_indices {
+        let rec = &opened_records[rec_idx];
+        let Some((roots_at_pos, threshold, cap_at_pos)) =
+            extract_record_roots_threshold_and_time(rec)
+        else {
+            break;
+        };
+        let filtered_roots: BTreeSet<String> = match pinned_filter {
+            None => roots_at_pos,
+            Some(tr) => roots_at_pos
+                .into_iter()
+                .filter(|k| {
+                    if tr.contains(k) {
+                        seen_pinned.insert(k.clone());
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .collect(),
+        };
+        states.push((rec.rec_ref.clone(), filtered_roots, threshold, cap_at_pos));
+    }
+
+    let mut revisions: Vec<RootRevision> = Vec::with_capacity(states.len());
+    for i in 0..states.len() {
+        let (ref state_ref, ref roots, threshold, ref cap) = states[i];
+        let superseded_by = states
+            .get(i + 1)
+            .map(|(next_ref, _, _, next_cap)| (next_ref.clone(), next_cap.clone()));
+        revisions.push(RootRevision {
+            state_ref: Some(state_ref.clone()),
+            roots: roots.clone(),
+            threshold,
+            admitted_at: Some(cap.clone()),
+            superseded_by,
+        });
+    }
+
+    if let Some(tr) = pinned_filter {
+        let unseen: BTreeSet<String> = tr.difference(&seen_pinned).cloned().collect();
+        revisions.extend(synthetic_revisions_for_pinned_roots(&unseen));
+    }
+
+    revisions
+}
+
+fn build_root_authority_from_start_records(
+    seq_indices: &[usize],
+    opened_records: &[OpenedRecord],
+    pinned_filter: Option<&BTreeSet<String>>,
+    suite: Suite,
+) -> RootAuthority {
+    if suite.is_cnsa2_v1() {
+        RootAuthority::Revisions(build_revisions_from_start_records(
+            seq_indices,
+            opened_records,
+            pinned_filter,
+        ))
+    } else {
+        RootAuthority::LegacyTenures(build_tenures_from_start_records(
+            seq_indices,
+            opened_records,
+            pinned_filter,
+        ))
+    }
+}
+
 fn extract_record_roots_and_time(rec: &OpenedRecord) -> Option<(BTreeSet<String>, UtcInstant)> {
     let cap_str = rec.payload.get("capturedAt")?.as_str()?;
     let cap = parse_rfc3339_instant(cap_str, None, false)?;
@@ -1598,13 +1794,16 @@ fn build_tenures_from_start_records(
 
 /// Evaluates Layer 2 `start` findings (`A6` Slice 1 & Slice 2), builds the optional top-level
 /// `"start"` report member, and constructs root tenures for `A5` (`trustedChain` or `trustedRoots`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_start(
     opened_records: &[OpenedRecord],
     opened_by_ref: &BTreeMap<String, usize>,
     any_sig_failed_by_idx: &[bool],
+    suite_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
     seal_covered_records: &BTreeMap<String, BTreeSet<String>>,
     opts: &VerifyOptions,
+    suite: Suite,
 ) -> StartEvaluation {
     let mut candidate_streams: BTreeSet<String> = BTreeSet::new();
     let mut streamless_start_records: Vec<usize> = Vec::new();
@@ -1738,6 +1937,7 @@ pub(crate) fn evaluate_start(
                                     seal_covered_records,
                                     &agent_principal_keys,
                                     &start_finding_by_idx,
+                                    suite,
                                 );
                                 if let Some((ch_ref, info)) = ok_info {
                                     ok_approvals_by_change.entry(ch_ref).or_default().push(info);
@@ -1763,11 +1963,13 @@ pub(crate) fn evaluate_start(
                         &candidate_streams,
                         opened_records,
                         any_sig_failed_by_idx,
+                        suite_failed_by_idx,
                         body_result_by_idx,
                         &start_finding_by_idx,
                         &mut spent_recovery_keys,
                         ok_apps,
                         opts,
+                        suite,
                     );
                     start_finding_by_idx.insert(rec_idx, f.clone());
                     stream_and_pin_findings.push(f);
@@ -1851,6 +2053,7 @@ pub(crate) fn evaluate_start(
             seal_covered_records,
             &agent_principal_keys,
             &start_finding_by_idx,
+            suite,
         );
         start_finding_by_idx.insert(a_idx, af.clone());
         approval_findings.push(af);
@@ -1986,21 +2189,22 @@ pub(crate) fn evaluate_start(
             } else if report_start.as_ref().and_then(|s| s.chain.as_deref()) == Some(tc)
                 && !ok_start_seq_indices_from_2.is_empty()
             {
-                let tenures = build_tenures_from_start_records(
+                let root_auth = build_root_authority_from_start_records(
                     &ok_start_seq_indices_from_2,
                     opened_records,
                     None,
+                    suite,
                 );
-                PinnedChainOutcome::Established(tenures)
+                PinnedChainOutcome::Established(root_auth)
             } else {
                 PinnedChainOutcome::Incomplete
             }
         }
     };
 
-    // §4.2.2 Root tenures under `trustedRoots`.
-    let trusted_roots_tenures = match &opts.trusted_roots {
-        None => Vec::new(),
+    // §4.2.2 / A12 §4.1.3 Root authority under `trustedRoots`.
+    let trusted_roots_authority = match &opts.trusted_roots {
+        None => RootAuthority::empty_for_suite(suite),
         Some(pinned_roots) => {
             if !any_stream_failed
                 && candidate_streams.len() == 1
@@ -2033,20 +2237,25 @@ pub(crate) fn evaluate_start(
                     valid_seq_indices.push(r_idx);
                     next_seq += 1;
                 }
-                build_tenures_from_start_records(
+                build_root_authority_from_start_records(
                     &valid_seq_indices,
                     opened_records,
                     Some(pinned_roots),
+                    suite,
                 )
+            } else if suite.is_cnsa2_v1() {
+                RootAuthority::Revisions(synthetic_revisions_for_pinned_roots(pinned_roots))
             } else {
-                pinned_roots
-                    .iter()
-                    .map(|k| RootTenure {
-                        key: k.clone(),
-                        admitted_at: None,
-                        ended_by: None,
-                    })
-                    .collect()
+                RootAuthority::LegacyTenures(
+                    pinned_roots
+                        .iter()
+                        .map(|k| RootTenure {
+                            key: k.clone(),
+                            admitted_at: None,
+                            ended_by: None,
+                        })
+                        .collect(),
+                )
             }
         }
     };
@@ -2058,6 +2267,6 @@ pub(crate) fn evaluate_start(
         findings: all_start_findings,
         report_start,
         pinned_outcome,
-        trusted_roots_tenures,
+        trusted_roots_authority,
     }
 }

@@ -1,12 +1,52 @@
 use super::canonical::{
-    decode_strict_base64, encode_canonical_json, is_bytes_ref, is_event_ref, is_evidence_ref,
-    parse_canonical_json, parse_rfc3339_instant, parse_v2_integer,
+    decode_strict_base64, encode_canonical_json, is_bytes_ref_for, is_event_ref_for,
+    is_evidence_ref_for, is_keyid_for_suite, parse_canonical_json, parse_rfc3339_instant,
+    parse_v2_integer,
 };
-use super::crypto::{compute_keyid, is_key_admissible, is_registered_algorithm};
+use super::crypto::{
+    compute_keyid_for_suite, is_key_admissible_for_suite, is_registered_algorithm_for_suite,
+};
+use super::suite::{DigestBytes, HashAlg, Suite};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 const TIMESTAMP_PATTERN: &str = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternHint {
+    Plain,
+    Timestamp,
+    HashNeutralBytesRef,
+    HashNeutralEvidenceRef,
+    HashNeutralEventRef,
+    HashNeutralExactRef,
+    HashNeutralKeyId,
+    HashNeutralDigest,
+    HashNeutralDefinitionRef,
+}
+
+fn classify_pattern(pat: &str) -> PatternHint {
+    match pat {
+        TIMESTAMP_PATTERN => PatternHint::Timestamp,
+        "^bytes:[a-z0-9-]+:[0-9a-f]+$" => PatternHint::HashNeutralBytesRef,
+        "^evidence:[a-z0-9-]+:[0-9a-f]+$" => PatternHint::HashNeutralEvidenceRef,
+        "^event:[a-z0-9-]+:[0-9a-f]+$" => PatternHint::HashNeutralEventRef,
+        "^(bytes|evidence|event):[a-z0-9-]+:[0-9a-f]+$"
+        | "^(?:bytes|evidence|event):[a-z0-9-]+:[0-9a-f]+$"
+        | "^(evidence|bytes|event):[a-z0-9-]+:[0-9a-f]+$"
+        | "^(?:evidence|bytes|event):[a-z0-9-]+:[0-9a-f]+$" => PatternHint::HashNeutralExactRef,
+        "^key:[a-z0-9-]+:[a-z0-9-]+:[0-9a-f]+$" => PatternHint::HashNeutralKeyId,
+        "^[a-z0-9-]+:[0-9a-f]+$" => PatternHint::HashNeutralDigest,
+        "^bytes:[a-z0-9-]+:[0-9a-f]+#[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+$" => {
+            PatternHint::HashNeutralDefinitionRef
+        }
+        _ => PatternHint::Plain,
+    }
+}
+
+fn is_cross_suite_citation_field(prop_name: &str) -> bool {
+    prop_name == "crossSuiteCitations"
+}
 
 const ALLOWED_SCHEMA_KEYS: [&str; 24] = [
     "type",
@@ -148,34 +188,34 @@ impl RefSpec {
         })
     }
 
-    fn matches_direct(&self, s: &str) -> bool {
+    fn matches_direct(&self, s: &str, hash_alg: HashAlg) -> bool {
         match &self.target {
-            RefTarget::Bytes => is_bytes_ref(s),
-            RefTarget::Evidence => is_evidence_ref(s),
-            RefTarget::Event => is_event_ref(s),
-            RefTarget::AnyOf(alts) => alts.iter().any(|alt| alt.matches_direct(s)),
+            RefTarget::Bytes => is_bytes_ref_for(s, hash_alg),
+            RefTarget::Evidence => is_evidence_ref_for(s, hash_alg),
+            RefTarget::Event => is_event_ref_for(s, hash_alg),
+            RefTarget::AnyOf(alts) => alts.iter().any(|alt| alt.matches_direct(s, hash_alg)),
         }
     }
 
-    fn matches(&self, s: &str) -> bool {
+    fn matches(&self, s: &str, hash_alg: HashAlg) -> bool {
         if let Some(rest) = s.strip_prefix("chain:") {
             let Some((chain_name, inner_ref)) = rest.split_once('/') else {
                 return false;
             };
-            if !is_evidence_ref(chain_name) {
+            if !is_evidence_ref_for(chain_name, hash_alg) {
                 return false;
             }
             if self.cross_chain {
-                return self.matches_direct(inner_ref);
+                return self.matches_direct(inner_ref, hash_alg);
             }
             if let RefTarget::AnyOf(alts) = &self.target {
                 return alts
                     .iter()
-                    .any(|alt| alt.cross_chain && alt.matches_direct(inner_ref));
+                    .any(|alt| alt.cross_chain && alt.matches_direct(inner_ref, hash_alg));
             }
             false
         } else {
-            self.matches_direct(s)
+            self.matches_direct(s, hash_alg)
         }
     }
 }
@@ -196,7 +236,7 @@ pub struct RequiresRule {
 pub struct DefNode {
     pub types: Vec<DefType>,
     pub enum_values: Option<Vec<Value>>,
-    pub pattern: Option<(CompiledBytePattern, bool)>,
+    pub pattern: Option<(CompiledBytePattern, PatternHint)>,
     pub minimum: Option<i64>,
     pub maximum: Option<i64>,
     pub items: Option<Box<DefNode>>,
@@ -301,8 +341,8 @@ fn parse_def_node(v: &Value, is_object_property: bool) -> Option<DefNode> {
         None => None,
         Some(Value::String(pat_str)) => {
             let compiled = CompiledBytePattern::compile(pat_str)?;
-            let is_ts = pat_str == TIMESTAMP_PATTERN;
-            Some((compiled, is_ts))
+            let hint = classify_pattern(pat_str);
+            Some((compiled, hint))
         }
         Some(_) => return None,
     };
@@ -616,18 +656,25 @@ impl ParsedDefinition {
     }
 
     pub fn validate_body(&self, body: &Value, signers: &[String]) -> bool {
-        validate_value(&self.schema, body, signers)
+        self.validate_body_for_suite(body, signers, Suite::Cnsa2V1)
+    }
+
+    pub fn validate_body_for_suite(&self, body: &Value, signers: &[String], suite: Suite) -> bool {
+        validate_value(&self.schema, body, signers, suite, false)
     }
 }
 
-fn parse_valid_key_bytes_obj(obj: &serde_json::Map<String, Value>) -> Option<(&str, Vec<u8>)> {
+fn parse_valid_key_bytes_obj(
+    obj: &serde_json::Map<String, Value>,
+    suite: Suite,
+) -> Option<(&str, Vec<u8>)> {
     let alg = obj.get("algorithm")?.as_str()?;
-    if !is_registered_algorithm(alg) {
+    if !is_registered_algorithm_for_suite(alg, suite) {
         return None;
     }
     let b64 = obj.get("bytes")?.as_str()?;
     let raw = decode_strict_base64(b64)?;
-    if !is_key_admissible(alg, &raw) {
+    if !is_key_admissible_for_suite(alg, &raw, suite) {
         return None;
     }
     Some((alg, raw))
@@ -699,7 +746,14 @@ fn array_items_unique(arr: &[Value]) -> bool {
     true
 }
 
-fn validate_value(node: &DefNode, value: &Value, signers: &[String]) -> bool {
+fn validate_value(
+    node: &DefNode,
+    value: &Value,
+    signers: &[String],
+    suite: Suite,
+    allow_foreign_hash: bool,
+) -> bool {
+    let hash_alg = suite.hash_alg();
     if !matches_def_types(&node.types, value) {
         return false;
     }
@@ -718,20 +772,69 @@ fn validate_value(node: &DefNode, value: &Value, signers: &[String]) -> bool {
                 return false;
             }
             if let Some(ref_spec) = &node.ref_spec {
-                if node.types.contains(&DefType::Ref) && !ref_spec.matches(s) {
+                if node.types.contains(&DefType::Ref) && !ref_spec.matches(s, hash_alg) {
                     return false;
                 }
             } else if node.is_exclusively_type(DefType::Ref)
-                && !(is_bytes_ref(s) || is_evidence_ref(s) || is_event_ref(s))
+                && !(is_bytes_ref_for(s, hash_alg)
+                    || is_evidence_ref_for(s, hash_alg)
+                    || is_event_ref_for(s, hash_alg))
             {
                 return false;
             }
-            if let Some((compiled, is_ts)) = &node.pattern {
+            if let Some((compiled, hint)) = &node.pattern {
                 if !compiled.is_match(s) {
                     return false;
                 }
-                if *is_ts && parse_rfc3339_instant(s, Some(9), false).is_none() {
-                    return false;
+                match hint {
+                    PatternHint::Plain => {}
+                    PatternHint::Timestamp => {
+                        if parse_rfc3339_instant(s, Some(9), false).is_none() {
+                            return false;
+                        }
+                    }
+                    PatternHint::HashNeutralBytesRef if !allow_foreign_hash => {
+                        if !is_bytes_ref_for(s, hash_alg) {
+                            return false;
+                        }
+                    }
+                    PatternHint::HashNeutralEvidenceRef if !allow_foreign_hash => {
+                        if !is_evidence_ref_for(s, hash_alg) {
+                            return false;
+                        }
+                    }
+                    PatternHint::HashNeutralEventRef if !allow_foreign_hash => {
+                        if !is_event_ref_for(s, hash_alg) {
+                            return false;
+                        }
+                    }
+                    PatternHint::HashNeutralExactRef if !allow_foreign_hash => {
+                        if !(is_bytes_ref_for(s, hash_alg)
+                            || is_evidence_ref_for(s, hash_alg)
+                            || is_event_ref_for(s, hash_alg))
+                        {
+                            return false;
+                        }
+                    }
+                    PatternHint::HashNeutralKeyId if !allow_foreign_hash => {
+                        if !is_keyid_for_suite(s, suite) {
+                            return false;
+                        }
+                    }
+                    PatternHint::HashNeutralDigest if !allow_foreign_hash => {
+                        if DigestBytes::parse_tagged(s, hash_alg).is_none() {
+                            return false;
+                        }
+                    }
+                    PatternHint::HashNeutralDefinitionRef if !allow_foreign_hash => {
+                        let Some((bref, _)) = s.split_once('#') else {
+                            return false;
+                        };
+                        if !is_bytes_ref_for(bref, hash_alg) {
+                            return false;
+                        }
+                    }
+                    _ => {}
                 }
             }
             if let Some(pos) = node.matches_signer
@@ -758,7 +861,7 @@ fn validate_value(node: &DefNode, value: &Value, signers: &[String]) -> bool {
         Value::Array(arr) => {
             if let Some(items_node) = &node.items {
                 for item in arr {
-                    if !validate_value(items_node, item, signers) {
+                    if !validate_value(items_node, item, signers, suite, allow_foreign_hash) {
                         return false;
                     }
                 }
@@ -793,15 +896,17 @@ fn validate_value(node: &DefNode, value: &Value, signers: &[String]) -> bool {
                 }
             }
             for (k, prop_node) in &node.properties {
-                if let Some(v) = obj.get(k)
-                    && !validate_value(prop_node, v, signers)
-                {
-                    return false;
+                if let Some(v) = obj.get(k) {
+                    let child_foreign = allow_foreign_hash || is_cross_suite_citation_field(k);
+                    if !validate_value(prop_node, v, signers, suite, child_foreign) {
+                        return false;
+                    }
                 }
             }
             if let Some(values_node) = &node.values {
                 for (k, v) in obj {
-                    if !node.properties.contains_key(k) && !validate_value(values_node, v, signers)
+                    if !node.properties.contains_key(k)
+                        && !validate_value(values_node, v, signers, suite, allow_foreign_hash)
                     {
                         return false;
                     }
@@ -868,7 +973,7 @@ fn validate_value(node: &DefNode, value: &Value, signers: &[String]) -> bool {
                     }
                 }
             }
-            if node.key_bytes && parse_valid_key_bytes_obj(obj).is_none() {
+            if node.key_bytes && parse_valid_key_bytes_obj(obj, suite).is_none() {
                 return false;
             }
             for (prop_name, prop_node) in &node.properties {
@@ -881,10 +986,10 @@ fn validate_value(node: &DefNode, value: &Value, signers: &[String]) -> bool {
                     let Some(key_obj) = obj.get(key_field).and_then(Value::as_object) else {
                         return false;
                     };
-                    let Some((alg, raw_pk)) = parse_valid_key_bytes_obj(key_obj) else {
+                    let Some((alg, raw_pk)) = parse_valid_key_bytes_obj(key_obj, suite) else {
                         return false;
                     };
-                    let Some(expected_kid) = compute_keyid(alg, &raw_pk) else {
+                    let Some(expected_kid) = compute_keyid_for_suite(alg, &raw_pk, suite) else {
                         return false;
                     };
                     if actual_kid != expected_kid {

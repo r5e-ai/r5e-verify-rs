@@ -1,17 +1,23 @@
 # r5e-verify-rs
 
-Clean-room offline Rust and zero-import WebAssembly verifier for Provenance v2 export bundles (`r5e.provenance-export/v2`).
+Clean-room offline Rust and zero-import WebAssembly verifier for Provenance v2 export bundles (`r5e.provenance-export/v2`) implementing ratified **Amendment A12 (`r5e.suite/cnsa2-v1`)**:
 
-Written strictly from the Provenance v2 specification, wire JSON schemas, and conformance vectors without reading or consulting the Elixir reference implementation. The core verification library (`r5e_verify_rs::provenance_v2`) embeds the five wire JSON schemas and twenty-eight base definitions (`vendor/provenance-v2/`) and makes no OS, filesystem, network, policy-engine, or wall-clock calls.
+- **Default cryptographic suite (`r5e.suite/cnsa2-v1`)**: FIPS 204 **ML-DSA-87** (pure Rust, `no_std`, `unsafe_code = "forbid"`), **SHA-384** content references / key IDs / RFC 9162 Merkle trees, and **ES384** strictly scoped as a root-only hardware-token stopgap under PQ-dominant thresholds (`1 <= threshold <= 16`, `count(es384 roots) < threshold`).
+- **Fail-closed suite binding**: `ChainStarted.body.suite` is required (`"r5e.suite/cnsa2-v1"`); absent or unknown suite revisions fail closed with zero silent fallback to legacy suites.
+- **R1 uniform quorum & authenticated root-set revisions**: parentless `Endorsement`, direct root-signed `Revocation`, and quorum `RootsChanged` require `>= threshold` distinct roots of an authenticated revision over the same DSSEv1 PAE with zero stray co-signers.
+- **Cross-suite citations**: `Checkpoint.body.crossSuiteCitations` are surfaced explicitly as `incomplete` (`cross_suite_membership_unchecked`) when verified without the foreign suite's tree.
+
+Written strictly from the Provenance v2 specification, wire JSON schemas, and conformance vectors without reading or consulting the Elixir reference implementation. The core verification library (`r5e_verify_rs::provenance_v2`) embeds the five wire JSON schemas and twenty-eight A12 base definitions (`vendor/provenance-v2/`) and makes no OS, filesystem, network, policy-engine, or wall-clock calls.
 
 ## CLI Usage
 
 ```sh
 recurse_verify [provenance] PATH_TO_BUNDLE.json \
+  [--suite-profile cnsa2-v1 | legacy-v2-sha256] \
   [--profile r5e-api] \
-  [--trusted-profile 'bytes:sha256:...'] \
-  [--trusted-root 'key:ed25519:sha256:...' | --root 'key:ed25519:sha256:...'] \
-  [--trusted-chain 'evidence:sha256:...' | --chain 'evidence:sha256:...'] \
+  [--trusted-profile 'bytes:sha384:...'] \
+  [--trusted-root 'key:ml-dsa-87:sha384:...' | --root 'key:ml-dsa-87:sha384:...'] \
+  [--trusted-chain 'evidence:sha384:...' | --chain 'evidence:sha384:...'] \
   [--min-start-seq N] \
   [--establish-authority] \
   [--trusted-publisher 'key:...[=domain,...]' | --publisher 'key:...[=domain,...]'] \
@@ -21,7 +27,7 @@ recurse_verify [provenance] PATH_TO_BUNDLE.json \
   [--allow-incomplete]
 ```
 
-Default trust is empty: no root, chain, capture profile, or definition publisher is trusted unless explicitly supplied by the reader. Passing `--profile r5e-api` opts in to the founding `r5e-api` Block 0 chain (`--chain evidence:sha256:7c45caf3de9a3014b662d67c44705b6fdb180c06492abbb9e4a216828ef686c5`, unless `--root` is explicitly passed) and publisher pin (`--publisher key:es256:sha256:2685eeac8d06dd75811f6b14fb45bde55c657957e3adface2ff8b0379c31cc33=r5e.io`).
+Default suite profile is `cnsa2-v1` (`r5e.suite/cnsa2-v1`) and default trust is empty: no root, chain, capture profile, or definition publisher is trusted unless explicitly supplied by the reader. Historical pre-A12 SHA-256/Ed25519/ES256 bundles require explicit opt-in via `--suite-profile legacy-v2-sha256` or `--profile r5e-api`. Passing `--profile r5e-api` opts in to `legacy-v2-sha256` plus the founding `r5e-api` Block 0 chain (`--chain evidence:sha256:7c45caf3de9a3014b662d67c44705b6fdb180c06492abbb9e4a216828ef686c5`, unless `--root` is explicitly passed) and publisher pin (`--publisher key:es256:sha256:2685eeac8d06dd75811f6b14fb45bde55c657957e3adface2ff8b0379c31cc33=r5e.io`).
 
 The verifier prints the `r5e.provenance-verify-report/v2` report as canonical JSON and exits:
 - `0` when established (`failed == 0 && incomplete == 0`, or `failed == 0` with `--allow-incomplete`),

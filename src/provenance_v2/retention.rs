@@ -1,7 +1,8 @@
 use super::canonical::{
-    is_bytes_ref, parse_canonical_json, parse_rfc3339_instant, parse_v2_integer,
+    is_bytes_ref_for, parse_canonical_json, parse_rfc3339_instant, parse_v2_integer,
 };
-use super::wire_schema::{WireSchemaKind, validate_wire_schema};
+use super::suite::{HashAlg, Suite};
+use super::wire_schema::{WireSchemaKind, validate_wire_schema_for_suite};
 use super::{BaseDefinitions, Finding, OpenedRecord, VerifyOptions};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,30 +73,30 @@ pub(crate) fn content_scope_of(rec: &OpenedRecord) -> Option<String> {
     }
 }
 
-fn collect_bytes_refs(val: &Value, out: &mut BTreeSet<String>) {
+fn collect_bytes_refs(val: &Value, hash_alg: HashAlg, out: &mut BTreeSet<String>) {
     match val {
         Value::String(s) => {
-            if is_bytes_ref(s) {
+            if is_bytes_ref_for(s, hash_alg) {
                 out.insert(s.clone());
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_bytes_refs(item, out);
+                collect_bytes_refs(item, hash_alg, out);
             }
         }
         Value::Object(map) => {
             for v in map.values() {
-                collect_bytes_refs(v, out);
+                collect_bytes_refs(v, hash_alg, out);
             }
         }
         _ => {}
     }
 }
 
-/// `A7` §4.4: Collects distinct `bytes:sha256:<64 hex>` references anywhere in `R.body`,
+/// `A7` §4.4: Collects distinct suite-governed `bytes:<hash>:<hex>` references anywhere in `R.body`,
 /// excluding `R.body.targets` when `R` is `RetentionHold` or `PayloadDisposition`.
-fn collect_record_content_refs(rec: &OpenedRecord) -> BTreeSet<String> {
+fn collect_record_content_refs(rec: &OpenedRecord, hash_alg: HashAlg) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let Some(body_val) = rec.payload.get("body") else {
         return out;
@@ -110,13 +111,13 @@ fn collect_record_content_refs(rec: &OpenedRecord) -> BTreeSet<String> {
                 if k == "targets" {
                     continue;
                 }
-                collect_bytes_refs(v, &mut out);
+                collect_bytes_refs(v, hash_alg, &mut out);
             }
         } else {
-            collect_bytes_refs(body_val, &mut out);
+            collect_bytes_refs(body_val, hash_alg, &mut out);
         }
     } else {
-        collect_bytes_refs(body_val, &mut out);
+        collect_bytes_refs(body_val, hash_alg, &mut out);
     }
     out
 }
@@ -183,9 +184,11 @@ enum ParsedProfileRetention {
     ByRecord { keep_content_for_seconds: i64 },
 }
 
-fn parse_capture_profile_retention(bytes: &[u8]) -> Option<ParsedProfileRetention> {
+fn parse_capture_profile_retention(bytes: &[u8], suite: Suite) -> Option<ParsedProfileRetention> {
     let val = parse_canonical_json(bytes)?;
-    if !val.is_object() || !validate_wire_schema(WireSchemaKind::CaptureProfile, &val) {
+    if !val.is_object()
+        || !validate_wire_schema_for_suite(WireSchemaKind::CaptureProfile, &val, Some(suite))
+    {
         return None;
     }
     let Some(ret_val) = val.get("retention") else {
@@ -220,14 +223,16 @@ pub(crate) fn evaluate_content_findings(
     sealer_ok_seal_refs: &BTreeSet<String>,
     a5_qualifying_seal_refs: &BTreeSet<String>,
     opts: &VerifyOptions,
+    suite: Suite,
     findings: &mut Vec<Finding>,
 ) {
     let profile_only_mode = opts.trusted_roots.is_none() && opts.trusted_chain.is_none();
+    let hash_alg = suite.hash_alg();
 
     // 1. Pre-index valid `CaptureProfile` retention policies by `blob_ref`.
     let mut valid_profile_retentions: BTreeMap<String, ParsedProfileRetention> = BTreeMap::new();
     for (blob_ref, raw_bytes) in valid_blobs {
-        if let Some(pol) = parse_capture_profile_retention(raw_bytes) {
+        if let Some(pol) = parse_capture_profile_retention(raw_bytes, suite) {
             valid_profile_retentions.insert(blob_ref.clone(), pol);
         }
     }
@@ -413,7 +418,7 @@ pub(crate) fn evaluate_content_findings(
 
     // 4. Evaluate `content` findings per opened record `R` (`A7` §5).
     for rec in opened_records {
-        let body_refs = collect_record_content_refs(rec);
+        let body_refs = collect_record_content_refs(rec, hash_alg);
         if body_refs.is_empty() {
             continue;
         }

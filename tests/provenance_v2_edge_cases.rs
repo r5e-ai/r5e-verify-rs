@@ -3,7 +3,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer, SigningKey};
 use r5e_verify_rs::provenance_v2::{
-    VerifyOptions,
+    BaseDefinitions, Suite, VerifyOptions,
     canonical::{
         bytes_ref_of, decode_base64, decode_strict_base64, encode_canonical_json, evidence_ref_of,
         hex_encode, parse_canonical_json, strict_json_parse,
@@ -17,15 +17,90 @@ use r5e_verify_rs::provenance_v2::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 static NEXT_TMP: AtomicUsize = AtomicUsize::new(0);
 
-fn vectors_cases_dir() -> PathBuf {
+struct LegacyDefs {
+    index: BTreeMap<String, String>,
+    blobs: Vec<(String, Vec<u8>)>,
+    base_defs: BaseDefinitions,
+}
+
+/// Historical pre-A12 `v2-sha256` base definitions extracted from `genesis/r5e-api/block-0-r5e-api.json`
+/// so legacy `Suite::LegacyV2Sha256` edge-case tests run without bundling pre-A12 definitions in WASM.
+static LEGACY_DEFS: LazyLock<LegacyDefs> = LazyLock::new(|| {
+    let b: Value =
+        serde_json::from_slice(include_bytes!("../genesis/r5e-api/block-0-r5e-api.json"))
+            .expect("block-0 bundle parses");
+    let mut index = BTreeMap::new();
+    let mut blobs = Vec::new();
+    let mut kind_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in b["blobs"].as_array().expect("blobs array") {
+        let raw = STANDARD
+            .decode(entry["base64"].as_str().expect("base64"))
+            .expect("valid base64");
+        if let Ok(j) = serde_json::from_slice::<Value>(&raw)
+            && let Some(kind) = j.get("kind").and_then(Value::as_str)
+            && j.get("schema").is_some()
+        {
+            let ref_str = entry["ref"].as_str().expect("ref").to_string();
+            index.insert(kind.to_string(), ref_str);
+            blobs.push((kind.replace('/', "__"), raw.clone()));
+            kind_blobs.push((kind.to_string(), raw));
+        }
+    }
+    assert_eq!(index.len(), 28, "expected all 28 pre-A12 base definitions");
+    let idx_bytes = serde_json::to_vec(&index).expect("serialize legacy index");
+    let file_refs: Vec<(&str, &[u8])> = kind_blobs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    let base_defs = BaseDefinitions::from_index_and_files(&idx_bytes, &file_refs)
+        .expect("legacy base definitions valid");
+    LegacyDefs {
+        index,
+        blobs,
+        base_defs,
+    }
+});
+
+fn legacy_opts() -> VerifyOptions {
+    let mut opts = VerifyOptions {
+        suite: Suite::LegacyV2Sha256,
+        base_definitions: Some(LEGACY_DEFS.base_defs.clone()),
+        ..Default::default()
+    };
+    for (_, raw) in &LEGACY_DEFS.blobs {
+        opts.insert_installed_definition_bytes(raw.clone());
+    }
+    opts
+}
+
+fn legacy_def_strings() -> Vec<String> {
+    LEGACY_DEFS
+        .blobs
+        .iter()
+        .map(|(_, raw)| String::from_utf8(raw.clone()).expect("utf8 def"))
+        .collect()
+}
+
+fn write_legacy_defs_dir(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    for (name, raw) in &LEGACY_DEFS.blobs {
+        fs::write(dir.join(format!("{name}.json")), raw).unwrap();
+    }
+}
+
+fn active_cases_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("R5E_PROVENANCE_VECTORS_DIR") {
         return PathBuf::from(dir).join("cases");
     }
@@ -33,6 +108,26 @@ fn vectors_cases_dir() -> PathBuf {
         .parent()
         .expect("workspace parent")
         .join("r5e-spec")
+        .join("cases")
+}
+
+fn vectors_cases_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("R5E_PROVENANCE_VECTORS_DIR") {
+        let legacy = PathBuf::from(&dir)
+            .join("legacy")
+            .join("v2-sha256")
+            .join("cases");
+        if legacy.exists() {
+            return legacy;
+        }
+        return PathBuf::from(dir).join("cases");
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace parent")
+        .join("r5e-spec")
+        .join("legacy")
+        .join("v2-sha256")
         .join("cases")
 }
 
@@ -210,10 +305,10 @@ fn canonical_json_rules_escapes_bounds_duplicates_and_non_bmp_keys() {
     // numbers outside §2.1 (`-0`, floats, big ints) pass §3 parse and fail schema (`malformed_bundle`, exit 1).
     assert!(strict_json_parse(br#"{"a":1,"a":2}"#).is_none());
     assert!(strict_json_parse(br#"{"a":-0}"#).is_some());
-    assert!(verify_bundle_bytes(br#"{"a":1,"a":1}"#, &VerifyOptions::default()).is_err());
+    assert!(verify_bundle_bytes(br#"{"a":1,"a":1}"#, &legacy_opts()).is_err());
     let neg_zero_report = verify_bundle_bytes(
         br#"{"format":"r5e.provenance-export/v2","records":[],"blobs":[],"keys":[],"seals":[],"proofs":[{"record":"evidence:sha256:0000000000000000000000000000000000000000000000000000000000000000","seal":"evidence:sha256:0000000000000000000000000000000000000000000000000000000000000000","index":-0,"siblings":[]}],"omissions":[]}"#,
-        &VerifyOptions::default(),
+        &legacy_opts(),
     )
     .expect("RFC 8259 -0 in outer bundle parses under §3 and reaches schema");
     assert_eq!(neg_zero_report.exit_code(false), 1);
@@ -422,47 +517,47 @@ fn definition_validator_key_bytes_derives_signers_and_all_rules() {
         "extraMap": {"k": 42},
         "anyRef": event_ref,
     });
-    assert!(parsed.validate_body(&valid_body, &signers));
+    assert!(parsed.validate_body_for_suite(&valid_body, &signers, Suite::LegacyV2Sha256));
 
     // Out-of-order timestamps across offsets (10:00:00+00:00 > 09:00:00Z) fails!
     let mut bad_order = valid_body.clone();
     bad_order["startTs"] = json!("2026-05-01T10:00:00+00:00");
-    assert!(!parsed.validate_body(&bad_order, &signers));
+    assert!(!parsed.validate_body_for_suite(&bad_order, &signers, Suite::LegacyV2Sha256));
 
     // Invalid calendar date (Feb 29 on non-leap year 2025) matching timestamp regex fails!
     let mut bad_cal = valid_body.clone();
     bad_cal["startTs"] = json!("2025-02-29T00:00:00Z");
-    assert!(!parsed.validate_body(&bad_cal, &signers));
+    assert!(!parsed.validate_body_for_suite(&bad_cal, &signers, Suite::LegacyV2Sha256));
 
     // Wrong derived key id fails!
     let mut bad_derived = valid_body.clone();
     bad_derived["derivedKid"] = json!(k2.keyid);
-    assert!(!parsed.validate_body(&bad_derived, &signers));
+    assert!(!parsed.validate_body_for_suite(&bad_derived, &signers, Suite::LegacyV2Sha256));
 
     // Non-strict base64 (`AB==`) or inadmissible key in `keyBytes` fails!
     let mut bad_kb = valid_body.clone();
     bad_kb["pubKey"]["bytes"] = json!("AB==");
-    assert!(!parsed.validate_body(&bad_kb, &signers));
+    assert!(!parsed.validate_body_for_suite(&bad_kb, &signers, Suite::LegacyV2Sha256));
 
     // Empty `nonEmpty` map fails!
     let mut bad_empty = valid_body.clone();
     bad_empty["extraMap"] = json!({});
-    assert!(!parsed.validate_body(&bad_empty, &signers));
+    assert!(!parsed.validate_body_for_suite(&bad_empty, &signers, Suite::LegacyV2Sha256));
 
     // Missing `requires.then` field fails!
     let mut bad_req = valid_body.clone();
     bad_req.as_object_mut().unwrap().remove("strictNote");
-    assert!(!parsed.validate_body(&bad_req, &signers));
+    assert!(!parsed.validate_body_for_suite(&bad_req, &signers, Suite::LegacyV2Sha256));
 
     // Both choices in `exactlyOne` fails!
     let mut bad_eo = valid_body.clone();
     bad_eo["choiceB"] = json!(false);
-    assert!(!parsed.validate_body(&bad_eo, &signers));
+    assert!(!parsed.validate_body_for_suite(&bad_eo, &signers, Suite::LegacyV2Sha256));
 
     // Both options in `atMostOne` fails!
     let mut bad_amo = valid_body.clone();
     bad_amo["opt2"] = json!("world");
-    assert!(!parsed.validate_body(&bad_amo, &signers));
+    assert!(!parsed.validate_body_for_suite(&bad_amo, &signers, Suite::LegacyV2Sha256));
 
     // Document-level faults must return `None` (`definition_not_available`):
     let bad_defs = [
@@ -621,7 +716,7 @@ fn unpinned_layer1_layer2_and_layer3_codes() {
         vec![],
         vec![],
     );
-    let r1 = verify_bundle_value(&b1, &VerifyOptions::default());
+    let r1 = verify_bundle_value(&b1, &legacy_opts());
     let codes1: Vec<&str> = r1.findings.iter().map(|f| f.code.as_str()).collect();
     assert!(codes1.contains(&"invalid_base64"));
     assert!(codes1.contains(&"conflicting_or_unreadable_key"));
@@ -780,7 +875,7 @@ fn unpinned_layer1_layer2_and_layer3_codes() {
             "siblings": []
         })],
     );
-    let r2 = verify_bundle_value(&b2, &VerifyOptions::default());
+    let r2 = verify_bundle_value(&b2, &legacy_opts());
     let codes2: Vec<&str> = r2.findings.iter().map(|f| f.code.as_str()).collect();
     assert!(codes2.contains(&"causes_not_sorted_and_unique"));
     assert!(codes2.contains(&"session_differs_from_body"));
@@ -1010,7 +1105,7 @@ fn merkle_uneven_inclusion_proofs_and_epoch_codes() {
             "siblings": []
         })],
     );
-    let rep = verify_bundle_value(&bundle, &VerifyOptions::default());
+    let rep = verify_bundle_value(&bundle, &legacy_opts());
     let codes: Vec<&str> = rep.findings.iter().map(|f| f.code.as_str()).collect();
     assert!(codes.contains(&"epoch_range_length"));
     assert!(codes.contains(&"epoch_stream"));
@@ -1022,10 +1117,11 @@ fn merkle_uneven_inclusion_proofs_and_epoch_codes() {
 #[test]
 fn cli_exit_codes_0_1_2_3_allow_incomplete_and_definitions_dir() {
     let bin = env!("CARGO_BIN_EXE_recurse_verify");
-    let cases = vectors_cases_dir();
+    let cases = active_cases_dir();
+    let legacy_cases = vectors_cases_dir();
 
-    // 1. Exit 0: `valid-single-record-ed25519` with its trusted profile and publisher
-    let c0_dir = cases.join("valid-single-record-ed25519");
+    // 1. Exit 0: `valid-single-record-ml-dsa-87` with its trusted profile and publisher
+    let c0_dir = cases.join("valid-single-record-ml-dsa-87");
     let c0_meta: Value =
         serde_json::from_slice(&fs::read(c0_dir.join("case.json")).unwrap()).unwrap();
     let mut cmd0 = Command::new(bin);
@@ -1044,8 +1140,8 @@ fn cli_exit_codes_0_1_2_3_allow_incomplete_and_definitions_dir() {
     // Output must be canonical JSON
     assert!(parse_canonical_json(out0_str.as_bytes()).is_some());
 
-    // 2. Exit 3 without `--allow-incomplete`, and Exit 0 WITH `--allow-incomplete`
-    let c3_bundle = cases.join("untrusted-profile").join("bundle.json");
+    // 2. Exit 3 without `--allow-incomplete` (missing trusted profile/publisher), and Exit 0 WITH `--allow-incomplete`
+    let c3_bundle = c0_dir.join("bundle.json");
     let out3 = Command::new(bin).arg(&c3_bundle).output().unwrap();
     assert_eq!(out3.status.code(), Some(3));
 
@@ -1058,7 +1154,9 @@ fn cli_exit_codes_0_1_2_3_allow_incomplete_and_definitions_dir() {
     assert_eq!(out3_allowed.status.code(), Some(0));
 
     // 3. Exit 1 when any check fails
-    let c1_bundle = cases.join("bad-signature").join("bundle.json");
+    let c1_bundle = cases
+        .join("mldsa87-tampered-payload-bad-signature")
+        .join("bundle.json");
     let out1 = Command::new(bin).arg(&c1_bundle).output().unwrap();
     assert_eq!(out1.status.code(), Some(1));
 
@@ -1081,16 +1179,17 @@ fn cli_exit_codes_0_1_2_3_allow_incomplete_and_definitions_dir() {
 
     // 5. `--definitions-dir` loads extra installed definition by hash
     let ext_with_def_bundle: Value = serde_json::from_slice(
-        &fs::read(cases.join("extension-kind-with-definition/bundle.json")).unwrap(),
+        &fs::read(legacy_cases.join("extension-kind-with-definition/bundle.json")).unwrap(),
     )
     .unwrap();
-    let ext_without_bundle_path = cases.join("extension-kind-without-definition/bundle.json");
+    let ext_without_bundle_path =
+        legacy_cases.join("extension-kind-without-definition/bundle.json");
     let ext_meta: Value = serde_json::from_slice(
-        &fs::read(cases.join("extension-kind-without-definition/case.json")).unwrap(),
+        &fs::read(legacy_cases.join("extension-kind-without-definition/case.json")).unwrap(),
     )
     .unwrap();
     let defs_dir = tmp.0.join("installed-defs");
-    fs::create_dir_all(&defs_dir).unwrap();
+    write_legacy_defs_dir(&defs_dir);
     for (idx, blob) in ext_with_def_bundle["blobs"]
         .as_array()
         .unwrap()
@@ -1103,6 +1202,7 @@ fn cli_exit_codes_0_1_2_3_allow_incomplete_and_definitions_dir() {
     let mut cmd_ext = Command::new(bin);
     cmd_ext
         .arg(&ext_without_bundle_path)
+        .args(["--suite-profile", "legacy-v2-sha256"])
         .arg("--definitions-dir")
         .arg(&defs_dir);
     for tp in ext_meta["trustedProfiles"].as_array().unwrap() {
@@ -1318,7 +1418,7 @@ fn publications_multiple_versions_failed_publisher_sig_and_second_seal() {
         &[&issuer],
     );
 
-    let mut opts = VerifyOptions::default();
+    let mut opts = legacy_opts();
     opts.trusted_profiles.insert(prof1_ref);
     opts.trusted_profiles.insert(prof2_ref);
     opts.trusted_publishers.insert(publisher.keyid.clone());
@@ -1358,11 +1458,11 @@ fn publications_multiple_versions_failed_publisher_sig_and_second_seal() {
 }
 
 fn base_schema_ref(kind_path: &str) -> String {
-    let idx: Value = serde_json::from_slice(include_bytes!(
-        "../vendor/provenance-v2/definitions/index.json"
-    ))
-    .unwrap();
-    idx[kind_path].as_str().unwrap().to_string()
+    LEGACY_DEFS
+        .index
+        .get(kind_path)
+        .unwrap_or_else(|| panic!("missing legacy base schema ref for {kind_path}"))
+        .clone()
 }
 
 fn find_authority_finding<'a>(
@@ -1387,7 +1487,7 @@ fn a5_link_narrowing_may_endorse_self_endorsement_and_16_link_cap() {
     let obs_sref = base_schema_ref("provenance.r5e.io/v2/Observation");
     let dummy_prof_ref = bytes_ref_of(b"absent-profile");
 
-    let mut opts = VerifyOptions::default();
+    let mut opts = legacy_opts();
     opts.trusted_roots = Some([root.keyid.clone()].into_iter().collect());
 
     // 1. Principal record gets NO authority finding under A5, and absent profileRef still emits A5 authority on others.
@@ -1872,7 +1972,7 @@ fn a5_link_narrowing_may_endorse_self_endorsement_and_16_link_cap() {
     chain_recs.push(obs16_rec);
     chain_recs.push(obs17_rec);
 
-    let mut depth_opts = VerifyOptions::default();
+    let mut depth_opts = legacy_opts();
     depth_opts.trusted_roots = Some([chain_keys[0].keyid.clone()].into_iter().collect());
     let depth_bundle = empty_bundle_with(
         chain_recs,
@@ -2087,7 +2187,7 @@ fn a5_coverage_acts_for_on_behalf_of_actor_prefixes_stream_prefixes_and_seal_str
         &[&sealer],
     );
 
-    let mut opts = VerifyOptions::default();
+    let mut opts = legacy_opts();
     opts.trusted_roots = Some([root.keyid.clone()].into_iter().collect());
     let bundle = empty_bundle_with(
         vec![
@@ -2352,7 +2452,7 @@ fn a5_successions_root_intermediate_badge_fork_cycle_16_step_cap_and_timestamps(
         &[&w1],
     );
 
-    let mut opts_a = VerifyOptions::default();
+    let mut opts_a = legacy_opts();
     opts_a.trusted_roots = Some([root1.keyid.clone()].into_iter().collect());
     let bundle_a = empty_bundle_with(
         vec![
@@ -2547,7 +2647,7 @@ fn a5_successions_root_intermediate_badge_fork_cycle_16_step_cap_and_timestamps(
     ];
     keys_b.extend(chain_s.iter().map(TestKey::key_json));
 
-    let mut opts_b = VerifyOptions::default();
+    let mut opts_b = legacy_opts();
     opts_b.trusted_roots = Some([root.keyid.clone()].into_iter().collect());
     let bundle_b = empty_bundle_with(recs_b.clone(), vec![], keys_b.clone(), vec![], vec![]);
     let rep_b = verify_bundle_value(&bundle_b, &opts_b);
@@ -2872,7 +2972,7 @@ fn a5_revocations_and_self_vs_above_endings_with_corroborating_seals() {
         &[&root],
     );
 
-    let mut opts = VerifyOptions::default();
+    let mut opts = legacy_opts();
     opts.trusted_roots = Some([root.keyid.clone()].into_iter().collect());
     let bundle1 = empty_bundle_with(
         vec![
@@ -3236,10 +3336,17 @@ fn a5_cli_trusted_root_establish_authority_and_wasm_ffi_options() {
 
     let trusted_profile = case_meta["trustedProfiles"][0].as_str().unwrap();
     let trusted_root = case_meta["trustedRoots"][0].as_str().unwrap();
+    let tmp = TempDir::new();
+    let legacy_defs_dir = tmp.0.join("legacy-defs");
+    write_legacy_defs_dir(&legacy_defs_dir);
+    let legacy_defs = legacy_def_strings();
 
     // 1. CLI with `--trusted-root` and `--trusted-profile` + `--allow-incomplete` (publication is incomplete in this vector)
     let out = Command::new(env!("CARGO_BIN_EXE_recurse_verify"))
         .arg(&bundle_path)
+        .args(["--suite-profile", "legacy-v2-sha256"])
+        .arg("--definitions-dir")
+        .arg(&legacy_defs_dir)
         .args(["--trusted-profile", trusted_profile])
         .args(["--trusted-root", trusted_root])
         .output()
@@ -3251,6 +3358,9 @@ fn a5_cli_trusted_root_establish_authority_and_wasm_ffi_options() {
     // 2. CLI with `--establish-authority` (Some(empty)): root endorsement gets `failed` / `no_standing`, exit 1
     let out_empty = Command::new(env!("CARGO_BIN_EXE_recurse_verify"))
         .arg(&bundle_path)
+        .args(["--suite-profile", "legacy-v2-sha256"])
+        .arg("--definitions-dir")
+        .arg(&legacy_defs_dir)
         .args([
             "--trusted-profile",
             trusted_profile,
@@ -3270,8 +3380,8 @@ fn a5_cli_trusted_root_establish_authority_and_wasm_ffi_options() {
 
     // 3. WASM FFI `trustedRoots`: absent/`null` -> §6.3 profile authority; `[]` -> Some(empty); `[root]` -> matches vector!
     for null_opts in [
-        json!({"trustedProfiles": [trusted_profile]}),
-        json!({"trustedProfiles": [trusted_profile], "trustedRoots": null}),
+        json!({"suiteProfile": "legacy-v2-sha256", "installedDefinitions": &legacy_defs, "trustedProfiles": [trusted_profile]}),
+        json!({"suiteProfile": "legacy-v2-sha256", "installedDefinitions": &legacy_defs, "trustedProfiles": [trusted_profile], "trustedRoots": null}),
     ] {
         let ffi_out: Value = serde_json::from_slice(
             &r5e_verify_rs::provenance_v2::wasm_ffi::verify_v2_ffi_bytes(
@@ -3295,6 +3405,8 @@ fn a5_cli_trusted_root_establish_authority_and_wasm_ffi_options() {
         &r5e_verify_rs::provenance_v2::wasm_ffi::verify_v2_ffi_bytes(
             &bundle_bytes,
             &serde_json::to_vec(&json!({
+                "suiteProfile": "legacy-v2-sha256",
+                "installedDefinitions": &legacy_defs,
                 "trustedProfiles": [trusted_profile],
                 "trustedRoots": []
             }))
@@ -3309,6 +3421,8 @@ fn a5_cli_trusted_root_establish_authority_and_wasm_ffi_options() {
         &r5e_verify_rs::provenance_v2::wasm_ffi::verify_v2_ffi_bytes(
             &bundle_bytes,
             &serde_json::to_vec(&json!({
+                "suiteProfile": "legacy-v2-sha256",
+                "installedDefinitions": &legacy_defs,
                 "trustedProfiles": [trusted_profile],
                 "trustedRoots": [trusted_root]
             }))
@@ -3507,7 +3621,7 @@ fn a5_revocation_by_handed_over_key_with_and_without_pre_handover_seal() {
         &[&worker],
     );
 
-    let mut opts = VerifyOptions::default();
+    let mut opts = legacy_opts();
     opts.trusted_roots = Some([root.keyid.clone()].into_iter().collect());
     let all_keys = vec![
         root.key_json(),
@@ -4241,7 +4355,7 @@ fn a5_five_row_revocation_loop_lead_in_and_link_own_authority_rules() {
         &[&key_b],
     );
 
-    let mut opts = VerifyOptions::default();
+    let mut opts = legacy_opts();
     opts.trusted_roots = Some([root.keyid.clone()].into_iter().collect());
     // Intentionally omit `unknown_iss.key_json()` so `end_missing_key_rec` has `missing_key`!
     let bundle = empty_bundle_with(
@@ -4440,7 +4554,7 @@ fn a5_definition_published_gets_no_authority_finding_under_trusted_roots_and_unc
 
     // 1. Under `trusted_roots` + trusted publisher: `DefinitionPublished` has NO `authority` finding,
     //    and the entire bundle is established (`failed == 0 && incomplete == 0`).
-    let mut opts_est = VerifyOptions::default();
+    let mut opts_est = legacy_opts();
     opts_est.trusted_roots = Some([root.keyid.clone()].into_iter().collect());
     opts_est.trusted_publishers = [publisher.keyid.clone()].into_iter().collect();
     let rep_est = verify_bundle_value(&bundle, &opts_est);
@@ -4457,7 +4571,7 @@ fn a5_definition_published_gets_no_authority_finding_under_trusted_roots_and_unc
 
     // 2. Under `trusted_roots` with NO trusted publisher: `DefinitionPublished` still gets NO
     //    `authority` finding, nothing fails (`failed == 0`), and `publication` findings are `incomplete`.
-    let mut opts_untrusted_pub = VerifyOptions::default();
+    let mut opts_untrusted_pub = legacy_opts();
     opts_untrusted_pub.trusted_roots = Some([root.keyid.clone()].into_iter().collect());
     let rep_untrusted_pub = verify_bundle_value(&bundle, &opts_untrusted_pub);
     assert!(find_authority_finding(&rep_untrusted_pub, &pub_ref).is_none());
@@ -4465,7 +4579,7 @@ fn a5_definition_published_gets_no_authority_finding_under_trusted_roots_and_unc
     assert_eq!(rep_untrusted_pub.summary.incomplete, 3);
 
     // 3. When `trusted_roots` is `None`, §6.3 applies unchanged (`DefinitionPublished` gets §6.3 `authority`).
-    let mut opts_no_roots = VerifyOptions::default();
+    let mut opts_no_roots = legacy_opts();
     opts_no_roots.trusted_profiles = [prof_ref.clone()].into_iter().collect();
     opts_no_roots.trusted_publishers = [publisher.keyid.clone()].into_iter().collect();
     let rep_no_roots = verify_bundle_value(&bundle, &opts_no_roots);
@@ -4638,7 +4752,7 @@ fn untrusted_definition_published_short_circuits_without_consulting_table() {
         vec![],
     );
 
-    let mut opts = VerifyOptions::default();
+    let mut opts = legacy_opts();
     opts.trusted_profiles.insert(prof_ref.clone());
     opts.trusted_publishers.insert(trusted_pub.keyid.clone());
     opts.trusted_publishers
@@ -4722,12 +4836,8 @@ fn untrusted_definition_published_short_circuits_without_consulting_table() {
 }
 
 fn make_full_definitions_list() -> Vec<Value> {
-    let idx: Value = serde_json::from_slice(include_bytes!(
-        "../vendor/provenance-v2/definitions/index.json"
-    ))
-    .unwrap();
-    idx.as_object()
-        .unwrap()
+    LEGACY_DEFS
+        .index
         .iter()
         .map(|(k, d)| json!({"kind": k, "definition": d}))
         .collect()
@@ -4959,7 +5069,7 @@ fn a6_chain_started_publication_all_rows_and_order_independence() {
     let (cs_bad_body_ref, cs_bad_body_rec) =
         mk_clean_cs("rbad", &missing_p_ref, &pub_key.keyid, vec![]);
 
-    let mut opts = VerifyOptions::default();
+    let mut opts = legacy_opts();
     opts.trusted_publishers.insert(pub_key.keyid.clone());
     opts.trusted_publishers.insert(unkeyed_pub.keyid.clone());
 
@@ -5090,7 +5200,7 @@ fn a6_start_stream_rows_1_to_10_unpinned_codes_and_stream_matching() {
         &[&pub_key],
     );
 
-    let mut opts = VerifyOptions::default();
+    let mut opts = legacy_opts();
     opts.trusted_publishers.insert(pub_key.keyid.clone());
     opts.trusted_roots = Some([root.keyid.clone()].into_iter().collect());
 
@@ -5611,7 +5721,7 @@ fn a6_deployment_rows_11_to_19_fork_tiebreak_and_a5_feeding() {
         }),
     ];
 
-    let mut root_opts = VerifyOptions::default();
+    let mut root_opts = legacy_opts();
     root_opts.trusted_publishers.insert(pub_key.keyid.clone());
     root_opts.trusted_roots = Some([root1.keyid.clone()].into_iter().collect());
 
@@ -5774,7 +5884,7 @@ fn a6_deployment_rows_11_to_19_fork_tiebreak_and_a5_feeding() {
         &[&boot],
     );
 
-    let mut chain_opts = VerifyOptions::default();
+    let mut chain_opts = legacy_opts();
     chain_opts.trusted_publishers.insert(pub_key.keyid.clone());
     chain_opts.trusted_chain = Some(valid_dep_ref.clone());
 
@@ -5944,7 +6054,7 @@ fn a6_deployment_rows_11_to_19_fork_tiebreak_and_a5_feeding() {
         }),
         &[&boot, &root1],
     );
-    let mut row16_opts = VerifyOptions::default();
+    let mut row16_opts = legacy_opts();
     row16_opts.trusted_publishers.insert(pub_key.keyid.clone());
     row16_opts.trusted_chain = Some(dep_on_unverified_ref.clone());
     let rep_row16 = verify_bundle_value(
@@ -6128,7 +6238,7 @@ fn a6_deployment_rows_11_to_19_fork_tiebreak_and_a5_feeding() {
     );
 
     // 5. `minStartSeq` on a bundle with NO candidate start stream uses `subject = "bundle"`.
-    let mut min_opts = VerifyOptions::default();
+    let mut min_opts = legacy_opts();
     min_opts.min_start_seq = Some(2);
     let rep_empty_min = verify_bundle_value(
         &empty_bundle_with(
@@ -6153,7 +6263,7 @@ fn a6_deployment_rows_11_to_19_fork_tiebreak_and_a5_feeding() {
 
 #[test]
 fn a6_cli_and_wasm_options_validation_and_canonical_start_output() {
-    let pinned_dir = vectors_cases_dir().join("start-accepted-under-a-pinned-chain");
+    let pinned_dir = active_cases_dir().join("valid-cnsa2-genesis-and-endorsement");
     let pinned_meta: Value =
         serde_json::from_slice(&fs::read(pinned_dir.join("case.json")).unwrap()).unwrap();
     let pinned_bundle_path = pinned_dir.join("bundle.json");
@@ -6163,7 +6273,12 @@ fn a6_cli_and_wasm_options_validation_and_canonical_start_output() {
             .unwrap();
     let pinned_expected_canonical = encode_canonical_json(&pinned_expected).unwrap();
 
-    let trusted_profile = pinned_meta["trustedProfiles"][0].as_str().unwrap();
+    let trusted_profiles: Vec<&str> = pinned_meta["trustedProfiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
     let trusted_publisher = pinned_meta["trustedPublishers"][0].as_str().unwrap();
     let trusted_chain = pinned_meta["trustedChain"].as_str().unwrap();
 
@@ -6174,9 +6289,7 @@ fn a6_cli_and_wasm_options_validation_and_canonical_start_output() {
     assert!(verify_bundle_bytes(&pinned_bundle_bytes, &bad_mutual).is_err());
 
     let mut bad_chain_fmt = VerifyOptions::default();
-    bad_chain_fmt.trusted_chain = Some(
-        "bytes:sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
-    );
+    bad_chain_fmt.trusted_chain = Some(format!("bytes:sha384:{}", "0".repeat(96)));
     assert!(verify_bundle_bytes(&pinned_bundle_bytes, &bad_chain_fmt).is_err());
 
     for bad_seq in [
@@ -6191,9 +6304,12 @@ fn a6_cli_and_wasm_options_validation_and_canonical_start_output() {
 
     // 2. CLI `--trusted-chain` and `--chain` alias succeed (`exit 0`) and emit canonical JSON with `"start"`:
     for chain_flag in ["--trusted-chain", "--chain"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_recurse_verify"))
-            .arg(&pinned_bundle_path)
-            .args(["--trusted-profile", trusted_profile])
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_recurse_verify"));
+        cmd.arg(&pinned_bundle_path);
+        for tp in &trusted_profiles {
+            cmd.args(["--trusted-profile", tp]);
+        }
+        let out = cmd
             .args(["--trusted-publisher", trusted_publisher])
             .args([chain_flag, trusted_chain])
             .args(["--min-start-seq", "2"])
@@ -6207,9 +6323,12 @@ fn a6_cli_and_wasm_options_validation_and_canonical_start_output() {
     }
 
     // CLI `--min-start-seq 3` yields `exit 3` (`start_below_minimum_position`), and `exit 0` with `--allow-incomplete`:
-    let out_min3 = Command::new(env!("CARGO_BIN_EXE_recurse_verify"))
-        .arg(&pinned_bundle_path)
-        .args(["--trusted-profile", trusted_profile])
+    let mut cmd_min3 = Command::new(env!("CARGO_BIN_EXE_recurse_verify"));
+    cmd_min3.arg(&pinned_bundle_path);
+    for tp in &trusted_profiles {
+        cmd_min3.args(["--trusted-profile", tp]);
+    }
+    let out_min3 = cmd_min3
         .args(["--trusted-publisher", trusted_publisher])
         .args(["--trusted-chain", trusted_chain])
         .args(["--min-start-seq", "3"])
@@ -6218,17 +6337,17 @@ fn a6_cli_and_wasm_options_validation_and_canonical_start_output() {
     assert_eq!(out_min3.status.code(), Some(3));
 
     // CLI `--root` alias works identically to `--trusted-root`:
-    let root_dir = vectors_cases_dir().join("start-accepted-under-a-trusted-root");
+    let root_dir = active_cases_dir().join("valid-trusted-root-no-start-stream-ml-dsa-87");
     let root_meta: Value =
         serde_json::from_slice(&fs::read(root_dir.join("case.json")).unwrap()).unwrap();
     let root_expected: Value =
         serde_json::from_slice(&fs::read(root_dir.join("expected-report.json")).unwrap()).unwrap();
-    let out_root_alias = Command::new(env!("CARGO_BIN_EXE_recurse_verify"))
-        .arg(root_dir.join("bundle.json"))
-        .args([
-            "--trusted-profile",
-            root_meta["trustedProfiles"][0].as_str().unwrap(),
-        ])
+    let mut cmd_root = Command::new(env!("CARGO_BIN_EXE_recurse_verify"));
+    cmd_root.arg(root_dir.join("bundle.json"));
+    for tp in root_meta["trustedProfiles"].as_array().unwrap() {
+        cmd_root.args(["--trusted-profile", tp.as_str().unwrap()]);
+    }
+    let out_root_alias = cmd_root
         .args([
             "--trusted-publisher",
             root_meta["trustedPublishers"][0].as_str().unwrap(),
@@ -6241,7 +6360,7 @@ fn a6_cli_and_wasm_options_validation_and_canonical_start_output() {
     assert_eq!(root_cli_rep, root_expected);
 
     // 3. CLI mutual exclusion & invalid option values MUST exit `2`:
-    let dummy_keyid = format!("key:ed25519:sha256:{}", "a".repeat(64));
+    let dummy_keyid = format!("key:ml-dsa-87:sha384:{}", "a".repeat(96));
     let invalid_cli_arg_sets: Vec<Vec<&str>> = vec![
         vec![
             "--trusted-root",
@@ -6277,7 +6396,7 @@ fn a6_cli_and_wasm_options_validation_and_canonical_start_output() {
     let wasm_ok: Value = serde_json::from_slice(&r5e_verify_rs::verify_v2_ffi_bytes(
         &pinned_bundle_bytes,
         &serde_json::to_vec(&json!({
-            "trustedProfiles": [trusted_profile],
+            "trustedProfiles": trusted_profiles,
             "trustedPublishers": [trusted_publisher],
             "trustedRoots": null,
             "trustedChain": trusted_chain,
@@ -6299,7 +6418,7 @@ fn a6_cli_and_wasm_options_validation_and_canonical_start_output() {
     for bad_wasm_opts in [
         json!({"trustedRoots": [], "trustedChain": trusted_chain}),
         json!({"trustedRoots": [dummy_keyid], "trustedChain": trusted_chain}),
-        json!({"trustedChain": "evidence:sha256:UPPERCASE"}),
+        json!({"trustedChain": "evidence:sha384:UPPERCASE"}),
         json!({"minStartSeq": 1}),
         json!({"minStartSeq": 0}),
         json!({"minStartSeq": -5}),
@@ -6454,7 +6573,7 @@ fn a6_slice2_terms_and_roots_changed_all_rows_and_spent_recovery_keys() {
             }),
             &[&boot, &r1],
         );
-        let mut opts = VerifyOptions::default();
+        let mut opts = legacy_opts();
         opts.trusted_publishers.insert(pub_key.keyid.clone());
         opts.trusted_chain = Some(bad_dep_ref.clone());
         let rep = verify_bundle_value(
@@ -6504,7 +6623,7 @@ fn a6_slice2_terms_and_roots_changed_all_rows_and_spent_recovery_keys() {
         &[&boot, &r1],
     );
 
-    let mut base_opts = VerifyOptions::default();
+    let mut base_opts = legacy_opts();
     base_opts.trusted_publishers.insert(pub_key.keyid.clone());
     base_opts.trusted_chain = Some(dep_ref.clone());
 
@@ -7287,7 +7406,7 @@ fn a6_slice2_root_change_approval_rows_a1_to_a15_and_late_bound_seals() {
         wrong_k.key_json(),
         sealer.key_json(),
     ];
-    let mut opts = VerifyOptions::default();
+    let mut opts = legacy_opts();
     opts.trusted_publishers.insert(pub_key.keyid.clone());
     opts.trusted_chain = Some(dep_ref.clone());
 
@@ -8401,7 +8520,7 @@ fn a6_slice2_root_tenures_stray_approval_predated_grant_and_cross_root_revocatio
         stranger_root.key_json(),
     ];
 
-    let mut opts_chain = VerifyOptions::default();
+    let mut opts_chain = legacy_opts();
     opts_chain.trusted_publishers.insert(pub_key.keyid.clone());
     opts_chain.trusted_chain = Some(dep_ref.clone());
 
@@ -8511,7 +8630,7 @@ fn a6_slice2_root_tenures_stray_approval_predated_grant_and_cross_root_revocatio
         &[&r_old],
     );
     let _ = (obs_sref, seal_sref);
-    let mut opts_pin_old = VerifyOptions::default();
+    let mut opts_pin_old = legacy_opts();
     opts_pin_old
         .trusted_publishers
         .insert(pub_key.keyid.clone());
@@ -8769,7 +8888,7 @@ fn a7_target_holds_until_boundaries_self_content_carveout_and_earliest_disposal(
         sealer.key_json(),
         stranger.key_json(),
     ];
-    let mut opts = VerifyOptions::default();
+    let mut opts = legacy_opts();
     opts.trusted_roots = Some([root.keyid.clone()].into_iter().collect());
 
     let missing_b1 = bytes_ref_of(b"missing-payload-b1");
@@ -9537,7 +9656,7 @@ fn a7_two_missing_refs_one_disposal_profile_only_pinned_chain_and_i128_bounds() 
         &[&disp_scope_ref],
     );
 
-    let mut opts_prof = VerifyOptions::default();
+    let mut opts_prof = legacy_opts();
     opts_prof.trusted_publishers.insert(pub_key.keyid.clone());
     opts_prof.trusted_profiles.insert(prof_zero_ref.clone());
     opts_prof.trusted_profiles.insert(prof_max_keep_ref.clone());
@@ -9858,7 +9977,7 @@ fn a7_two_missing_refs_one_disposal_profile_only_pinned_chain_and_i128_bounds() 
         {"ref": b2, "reason": "expired"}
     ]);
 
-    let mut opts_chain_est = VerifyOptions::default();
+    let mut opts_chain_est = legacy_opts();
     opts_chain_est
         .trusted_publishers
         .insert(pub_key.keyid.clone());
@@ -10210,7 +10329,7 @@ fn a7_multi_signer_ordinary_kind_under_trusted_roots() {
         &[&s1_ok],
     );
 
-    let mut opts = VerifyOptions::default();
+    let mut opts = legacy_opts();
     opts.trusted_publishers.insert(pub_key.keyid.clone());
     opts.trusted_roots = Some([root.keyid.clone()].into_iter().collect());
 
@@ -10379,12 +10498,12 @@ fn a9_definition_grammar_bounds_sets_and_typed_cross_chain_refs() {
         "evRef": ev_a,
         "xRef": format!("chain:{chain_c}/{ev_b}"),
     });
-    assert!(parsed.validate_body(&valid_body, &[]));
+    assert!(parsed.validate_body_for_suite(&valid_body, &[], Suite::LegacyV2Sha256));
 
     // Direct evidence ref also accepted on `crossChain: true`:
     let mut direct_xref = valid_body.clone();
     direct_xref["xRef"] = json!(ev_b);
-    assert!(parsed.validate_body(&direct_xref, &[]));
+    assert!(parsed.validate_body_for_suite(&direct_xref, &[], Suite::LegacyV2Sha256));
 
     // Duplicate object items with different key construction order fail `unique: true`:
     let mut dup_set = valid_body.clone();
@@ -10395,34 +10514,34 @@ fn a9_definition_grammar_bounds_sets_and_typed_cross_chain_refs() {
     m2.insert("y".into(), json!([true, {"z": 2}]));
     m2.insert("x".into(), json!(1));
     dup_set["setField"] = json!([Value::Object(m1), Value::Object(m2)]);
-    assert!(!parsed.validate_body(&dup_set, &[]));
+    assert!(!parsed.validate_body_for_suite(&dup_set, &[], Suite::LegacyV2Sha256));
 
     // `maxLength: 4` counts UTF-8 bytes ("ééé" = 3 chars, 6 UTF-8 bytes -> fails):
     let mut too_long_utf8 = valid_body.clone();
     too_long_utf8["boundedMap"]["extra_1"] = json!("ééé");
-    assert!(!parsed.validate_body(&too_long_utf8, &[]));
+    assert!(!parsed.validate_body_for_suite(&too_long_utf8, &[], Suite::LegacyV2Sha256));
     too_long_utf8["boundedMap"]["extra_1"] = json!(true);
-    assert!(parsed.validate_body(&too_long_utf8, &[]));
+    assert!(parsed.validate_body_for_suite(&too_long_utf8, &[], Suite::LegacyV2Sha256));
 
     // `maxEntries: 2` rejects 3 entries:
     let mut too_many = valid_body.clone();
     too_many["boundedMap"] = json!({"declared": "ab", "k1": 1, "k2": 2});
-    assert!(!parsed.validate_body(&too_many, &[]));
+    assert!(!parsed.validate_body_for_suite(&too_many, &[], Suite::LegacyV2Sha256));
 
     // `keys` rejects both lookahead-excluded key ("reserved") and trailing newline ("ok\n"):
     let mut bad_key_reserved = valid_body.clone();
     bad_key_reserved["boundedMap"] = json!({"reserved": 1});
-    assert!(!parsed.validate_body(&bad_key_reserved, &[]));
+    assert!(!parsed.validate_body_for_suite(&bad_key_reserved, &[], Suite::LegacyV2Sha256));
     let mut bad_key_nl = valid_body.clone();
     bad_key_nl["boundedMap"] = json!({"abc\n": 1});
-    assert!(!parsed.validate_body(&bad_key_nl, &[]));
+    assert!(!parsed.validate_body_for_suite(&bad_key_nl, &[], Suite::LegacyV2Sha256));
 
     // `evRef` rejects `bytes:` and `chain:` when `crossChain` is not enabled:
     let mut bad_ev = valid_body.clone();
     bad_ev["evRef"] = json!(format!("bytes:sha256:{}", "a".repeat(64)));
-    assert!(!parsed.validate_body(&bad_ev, &[]));
+    assert!(!parsed.validate_body_for_suite(&bad_ev, &[], Suite::LegacyV2Sha256));
     bad_ev["evRef"] = json!(format!("chain:{chain_c}/{ev_a}"));
-    assert!(!parsed.validate_body(&bad_ev, &[]));
+    assert!(!parsed.validate_body_for_suite(&bad_ev, &[], Suite::LegacyV2Sha256));
 
     // `xRef` rejects label chain name, `bytes:` chain name, `bytes:` inner ref, and 2-hop `chain:`:
     for bad_xref in [
@@ -10434,7 +10553,7 @@ fn a9_definition_grammar_bounds_sets_and_typed_cross_chain_refs() {
         let mut b = valid_body.clone();
         b["xRef"] = json!(bad_xref);
         assert!(
-            !parsed.validate_body(&b, &[]),
+            !parsed.validate_body_for_suite(&b, &[], Suite::LegacyV2Sha256),
             "expected failure for {bad_xref}"
         );
     }
@@ -10477,36 +10596,13 @@ fn a9_seal_chain_excludes_failed_seals_from_authority_and_retention_coverage() {
     let sealer = TestKey::from_seed(233);
     let pub_key = TestKey::from_seed(234);
 
-    let base = r5e_verify_rs::provenance_v2::default_base_definitions();
-    let idx_val: Value = serde_json::from_slice(include_bytes!(
-        "../vendor/provenance-v2/definitions/index.json"
-    ))
-    .unwrap();
-    let obs_sref = idx_val["provenance.r5e.io/v2/Observation"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let end_sref = idx_val["provenance.r5e.io/v2/Endorsement"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let rev_sref = idx_val["provenance.r5e.io/v2/Revocation"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let disp_sref = idx_val["provenance.r5e.io/v2/PayloadDisposition"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let seal_sref = idx_val["provenance.r5e.io/v2/EpochSeal"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let dp_sref = idx_val["provenance.r5e.io/v2/DefinitionPublished"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(base.contains_index_ref(&obs_sref));
+    let obs_sref = base_schema_ref("provenance.r5e.io/v2/Observation");
+    let end_sref = base_schema_ref("provenance.r5e.io/v2/Endorsement");
+    let rev_sref = base_schema_ref("provenance.r5e.io/v2/Revocation");
+    let disp_sref = base_schema_ref("provenance.r5e.io/v2/PayloadDisposition");
+    let seal_sref = base_schema_ref("provenance.r5e.io/v2/EpochSeal");
+    let dp_sref = base_schema_ref("provenance.r5e.io/v2/DefinitionPublished");
+    assert!(LEGACY_DEFS.index.values().any(|r| r == &obs_sref));
 
     let prof_val = json!({
         "format": "r5e.capture-profile/v2",
@@ -10779,7 +10875,7 @@ fn a9_seal_chain_excludes_failed_seals_from_authority_and_retention_coverage() {
         &[&sealer],
     );
 
-    let mut opts = VerifyOptions::default();
+    let mut opts = legacy_opts();
     opts.trusted_publishers
         .insert(format!("{}=r5e.io", pub_key.keyid));
     opts.trusted_roots = Some([root.keyid.clone()].into_iter().collect());
@@ -10860,7 +10956,7 @@ fn a9_seal_chain_excludes_failed_seals_from_authority_and_retention_coverage() {
 
     // And under profile-only mode (where `authority` on `disp` is `ok`), `bad_ret_seal_ref` failing `seal_chain`
     // MUST exclude it from §6.4a retention seal coverage (`disposal_not_sealed` instead of `disposed_by_record`)!
-    let mut prof_opts = VerifyOptions::default();
+    let mut prof_opts = legacy_opts();
     prof_opts
         .trusted_publishers
         .insert(format!("{}=r5e.io", pub_key.keyid));
@@ -10934,18 +11030,8 @@ fn a9_publisher_domains_union_chain_started_cli_and_wasm_ffi() {
     let pub_key = TestKey::from_seed(241);
     let boot = TestKey::from_seed(242);
 
-    let idx_val: Value = serde_json::from_slice(include_bytes!(
-        "../vendor/provenance-v2/definitions/index.json"
-    ))
-    .unwrap();
-    let cs_sref = idx_val["provenance.r5e.io/v2/ChainStarted"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let dp_sref = idx_val["provenance.r5e.io/v2/DefinitionPublished"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let cs_sref = base_schema_ref("provenance.r5e.io/v2/ChainStarted");
+    let dp_sref = base_schema_ref("provenance.r5e.io/v2/DefinitionPublished");
 
     let (custom_def_ref, custom_def_blob) = make_blob(&json!({
         "format": "r5e.kind-definition/v1",
@@ -11016,7 +11102,7 @@ fn a9_publisher_domains_union_chain_started_cli_and_wasm_ffi() {
     // 1. Publisher believed ONLY about `r5e.io` -> `DefinitionPublished` lists `acme.example/v1/Note`
     //    outside `r5e.io`, so BOTH `DefinitionPublished` (`about = p_ref`) AND `ChainStarted` (`about = p_ref`)
     //    get `incomplete / publisher_not_trusted`!
-    let mut opts_r5e_only = VerifyOptions::default();
+    let mut opts_r5e_only = legacy_opts();
     opts_r5e_only
         .add_trusted_publisher(format!("{}=r5e.io", pub_key.keyid))
         .unwrap();
@@ -11046,7 +11132,10 @@ fn a9_publisher_domains_union_chain_started_cli_and_wasm_ffi() {
 
     // 2. Repeated key id union (`pub=r5e.io` + `pub=example`) covers `provenance.r5e.io` AND `acme.example` -> `ChainStarted` is `ok`!
     //    Test via WASM FFI `verify_v2_ffi_bytes` AND CLI `--publisher`!
+    let legacy_defs = legacy_def_strings();
     let ffi_opts = serde_json::to_vec(&json!({
+        "suiteProfile": "legacy-v2-sha256",
+        "installedDefinitions": &legacy_defs,
         "publishers": [
             format!("{}=r5e.io", pub_key.keyid),
             format!("{}=example", pub_key.keyid)
@@ -11070,7 +11159,7 @@ fn a9_publisher_domains_union_chain_started_cli_and_wasm_ffi() {
     let bad_ffi_out: Value = serde_json::from_slice(
         &r5e_verify_rs::provenance_v2::wasm_ffi::verify_v2_ffi_bytes(
             &bundle_bytes,
-            &serde_json::to_vec(&json!({"publishers": [format!("{}=", pub_key.keyid)]})).unwrap(),
+            &serde_json::to_vec(&json!({"suiteProfile": "legacy-v2-sha256", "publishers": [format!("{}=", pub_key.keyid)]})).unwrap(),
         ),
     )
     .unwrap();
@@ -11078,11 +11167,16 @@ fn a9_publisher_domains_union_chain_started_cli_and_wasm_ffi() {
     assert_eq!(bad_ffi_out["exitCode"], json!(2));
 
     let tmp = TempDir::new();
+    let legacy_defs_dir = tmp.0.join("legacy-defs");
+    write_legacy_defs_dir(&legacy_defs_dir);
     let bpath = tmp.0.join("bundle.json");
     fs::write(&bpath, &bundle_bytes).unwrap();
     let bin = env!("CARGO_BIN_EXE_recurse_verify");
     let ok_cli = Command::new(bin)
         .arg(&bpath)
+        .args(["--suite-profile", "legacy-v2-sha256"])
+        .arg("--definitions-dir")
+        .arg(&legacy_defs_dir)
         .arg("--publisher")
         .arg(format!("{}=r5e.io", pub_key.keyid))
         .arg("--publisher")
@@ -11094,6 +11188,7 @@ fn a9_publisher_domains_union_chain_started_cli_and_wasm_ffi() {
 
     let bad_cli = Command::new(bin)
         .arg(&bpath)
+        .args(["--suite-profile", "legacy-v2-sha256"])
         .arg("--publisher")
         .arg(format!("{}=", pub_key.keyid))
         .output()
@@ -11107,26 +11202,10 @@ fn a9_seal_ranges_overlap_precedence_lowest_ref_and_coverage_exclusion() {
     let actor_key = TestKey::from_seed(246);
     let sealer = TestKey::from_seed(247);
 
-    let idx_val: Value = serde_json::from_slice(include_bytes!(
-        "../vendor/provenance-v2/definitions/index.json"
-    ))
-    .unwrap();
-    let obs_sref = idx_val["provenance.r5e.io/v2/Observation"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let end_sref = idx_val["provenance.r5e.io/v2/Endorsement"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let rev_sref = idx_val["provenance.r5e.io/v2/Revocation"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let seal_sref = idx_val["provenance.r5e.io/v2/EpochSeal"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let obs_sref = base_schema_ref("provenance.r5e.io/v2/Observation");
+    let end_sref = base_schema_ref("provenance.r5e.io/v2/Endorsement");
+    let rev_sref = base_schema_ref("provenance.r5e.io/v2/Revocation");
+    let seal_sref = base_schema_ref("provenance.r5e.io/v2/EpochSeal");
 
     let (prof_ref, prof_blob) = make_retention_profile(
         json!({
@@ -11314,7 +11393,7 @@ fn a9_seal_ranges_overlap_precedence_lowest_ref_and_coverage_exclusion() {
         &[&sealer],
     );
 
-    let mut opts = VerifyOptions::default();
+    let mut opts = legacy_opts();
     opts.trusted_roots = Some([root.keyid.clone()].into_iter().collect());
 
     let rep = verify_bundle_value(
