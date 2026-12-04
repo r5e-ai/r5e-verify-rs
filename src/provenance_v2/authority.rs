@@ -2,7 +2,7 @@
 
 use super::canonical::{UtcInstant, parse_keyid, parse_rfc3339_instant};
 use super::suite::Suite;
-use super::{Finding, OpenedRecord};
+use super::{DefAuthStatus, Finding, OpenedRecord};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -196,7 +196,9 @@ impl RootAuthority {
                 }
 
                 // Step (f): latest superseded quorum revision.
-                let (_, (end_ref, end_time)) = latest_closed.expect("non-empty closed quorum revs");
+                let Some((_, (end_ref, end_time))) = latest_closed else {
+                    return RootActMatch::QuorumNotMet;
+                };
                 RootActMatch::Closed {
                     end_ref: end_ref.clone(),
                     end_time: end_time.clone(),
@@ -394,11 +396,13 @@ impl SuccessionIndex {
                 };
                 path_edges.push(edge.clone());
                 if edge.successor == *start_key {
-                    let min_time = &path_edges
+                    let Some(min_edge) = path_edges
                         .iter()
                         .min_by(|a, b| a.captured_at.cmp(&b.captured_at))
-                        .unwrap()
-                        .captured_at;
+                    else {
+                        break;
+                    };
+                    let min_time = &min_edge.captured_at;
                     let earliest_edges: Vec<SuccessionEdge> = path_edges
                         .iter()
                         .filter(|e| &e.captured_at == min_time)
@@ -419,7 +423,10 @@ impl SuccessionIndex {
                     break;
                 }
                 path_keys.push(edge.successor.clone());
-                curr = path_keys.last().unwrap().as_str();
+                let Some(next_curr) = path_keys.last() else {
+                    break;
+                };
+                curr = next_curr.as_str();
             }
         }
 
@@ -806,7 +813,9 @@ fn walk_lineage<'a>(
     seen_refs.insert(bottom_link.rec_ref.as_str());
 
     loop {
-        let curr = *rev_links.last().unwrap();
+        let Some(&curr) = rev_links.last() else {
+            return LineageWalk::Invalid;
+        };
         match &curr.parent {
             None => {
                 if curr.is_badge {
@@ -1371,6 +1380,7 @@ fn has_no_standing(
 fn collect_authority_records(
     opened_records: &[OpenedRecord],
     body_result_by_idx: &[String],
+    def_auth_by_idx: &[DefAuthStatus],
     suite: Suite,
 ) -> (
     BTreeMap<String, LinkNode>,
@@ -1382,7 +1392,10 @@ fn collect_authority_records(
     let mut auth_revocations: Vec<RevocationRecord> = Vec::new();
 
     for (idx, rec) in opened_records.iter().enumerate() {
-        if !rec.all_sigs_ok || body_result_by_idx[idx] != "ok" {
+        if !rec.all_sigs_ok
+            || body_result_by_idx[idx] != "ok"
+            || def_auth_by_idx[idx] != DefAuthStatus::Authenticated
+        {
             continue;
         }
         match rec.kind_path().as_deref() {
@@ -1457,6 +1470,7 @@ fn solve_revocations_and_seals<'a>(
     opened_by_ref: &BTreeMap<String, usize>,
     any_sig_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
+    def_auth_by_idx: &[DefAuthStatus],
     seal_covered_records: &BTreeMap<String, BTreeSet<String>>,
     root_auth: &RootAuthority,
 ) -> RevocationsAndSeals<'a> {
@@ -1522,7 +1536,9 @@ fn solve_revocations_and_seals<'a>(
                     continue;
                 };
                 let seal_rec = &opened_records[seal_idx];
-                if !seal_rec.all_sigs_ok || seal_rec.kind_path().as_deref() != Some(KIND_EPOCH_SEAL)
+                if !seal_rec.all_sigs_ok
+                    || def_auth_by_idx[seal_idx] != DefAuthStatus::Authenticated
+                    || seal_rec.kind_path().as_deref() != Some(KIND_EPOCH_SEAL)
                 {
                     continue;
                 }
@@ -1665,6 +1681,7 @@ pub(crate) fn compute_qualifying_shown_times_for_roots(
     opened_by_ref: &BTreeMap<String, usize>,
     any_sig_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
+    def_auth_by_idx: &[DefAuthStatus],
     seal_covered_records: &BTreeMap<String, BTreeSet<String>>,
     prior_roots: &BTreeSet<String>,
     prior_threshold: usize,
@@ -1691,7 +1708,7 @@ pub(crate) fn compute_qualifying_shown_times_for_roots(
         )
     };
     let (valid_links, succ, auth_revocations) =
-        collect_authority_records(opened_records, body_result_by_idx, suite);
+        collect_authority_records(opened_records, body_result_by_idx, def_auth_by_idx, suite);
     let (_, _, _, shown_times_by_ref) = solve_revocations_and_seals(
         &valid_links,
         &succ,
@@ -1700,6 +1717,7 @@ pub(crate) fn compute_qualifying_shown_times_for_roots(
         opened_by_ref,
         any_sig_failed_by_idx,
         body_result_by_idx,
+        def_auth_by_idx,
         seal_covered_records,
         &root_auth,
     );
@@ -1718,6 +1736,7 @@ pub(crate) fn compute_authority_findings(
     opened_by_ref: &BTreeMap<String, usize>,
     any_sig_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
+    def_auth_by_idx: &[DefAuthStatus],
     multi_sig_mismatch_by_idx: &[bool],
     seal_covered_records: &BTreeMap<String, BTreeSet<String>>,
     root_auth: &RootAuthority,
@@ -1726,7 +1745,7 @@ pub(crate) fn compute_authority_findings(
 ) -> BTreeSet<String> {
     let suite = root_auth.suite();
     let (valid_links, succ, auth_revocations) =
-        collect_authority_records(opened_records, body_result_by_idx, suite);
+        collect_authority_records(opened_records, body_result_by_idx, def_auth_by_idx, suite);
     let (target_lineages, active_rev_indices, entitled_revocations_by_target, shown_times_by_ref) =
         solve_revocations_and_seals(
             &valid_links,
@@ -1736,6 +1755,7 @@ pub(crate) fn compute_authority_findings(
             opened_by_ref,
             any_sig_failed_by_idx,
             body_result_by_idx,
+            def_auth_by_idx,
             seal_covered_records,
             root_auth,
         );
@@ -1751,48 +1771,82 @@ pub(crate) fn compute_authority_findings(
         if is_exempt_from_a5_authority(kind_path.as_deref()) {
             continue;
         }
-        let finding = match kind_path.as_deref() {
-            Some(KIND_ENDORSEMENT | KIND_BADGE) => evaluate_link_record(
-                rec_idx,
-                rec,
-                &valid_links,
-                opened_records,
-                opened_by_ref,
-                any_sig_failed_by_idx,
-                body_result_by_idx,
-                &entitled_revocations_by_target,
-                root_auth,
-                &succ,
-                &shown_times_by_ref,
-            ),
-            Some(KIND_REVOCATION) => evaluate_revocation_record(
-                rec_idx,
-                rec,
-                opened_records,
-                opened_by_ref,
-                any_sig_failed_by_idx,
-                body_result_by_idx,
-                &valid_links,
-                &target_lineages,
-                &auth_rev_refs,
-                &active_rev_refs,
-                root_auth,
-                &succ,
-                &shown_times_by_ref,
-            ),
-            _ => evaluate_ordinary_record(
-                rec,
-                multi_sig_mismatch_by_idx[rec_idx],
-                &valid_links,
-                opened_records,
-                opened_by_ref,
-                any_sig_failed_by_idx,
-                body_result_by_idx,
-                &entitled_revocations_by_target,
-                root_auth,
-                &succ,
-                &shown_times_by_ref,
-            ),
+        let finding = if def_auth_by_idx[rec_idx] == DefAuthStatus::CoreMismatch {
+            Finding::new(
+                2,
+                &rec.rec_ref,
+                "authority",
+                "failed",
+                "core_definition_mismatch",
+                rec.payload
+                    .get("schemaRef")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            )
+        } else if body_result_by_idx[rec_idx] == "ok"
+            && rec.all_sigs_ok
+            && def_auth_by_idx[rec_idx] != DefAuthStatus::Authenticated
+        {
+            let res = if def_auth_by_idx[rec_idx] == DefAuthStatus::Failed {
+                "failed"
+            } else {
+                "incomplete"
+            };
+            Finding::new(
+                2,
+                &rec.rec_ref,
+                "authority",
+                res,
+                "unauthenticated_definition",
+                rec.payload
+                    .get("schemaRef")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            )
+        } else {
+            match kind_path.as_deref() {
+                Some(KIND_ENDORSEMENT | KIND_BADGE) => evaluate_link_record(
+                    rec_idx,
+                    rec,
+                    &valid_links,
+                    opened_records,
+                    opened_by_ref,
+                    any_sig_failed_by_idx,
+                    body_result_by_idx,
+                    &entitled_revocations_by_target,
+                    root_auth,
+                    &succ,
+                    &shown_times_by_ref,
+                ),
+                Some(KIND_REVOCATION) => evaluate_revocation_record(
+                    rec_idx,
+                    rec,
+                    opened_records,
+                    opened_by_ref,
+                    any_sig_failed_by_idx,
+                    body_result_by_idx,
+                    &valid_links,
+                    &target_lineages,
+                    &auth_rev_refs,
+                    &active_rev_refs,
+                    root_auth,
+                    &succ,
+                    &shown_times_by_ref,
+                ),
+                _ => evaluate_ordinary_record(
+                    rec,
+                    multi_sig_mismatch_by_idx[rec_idx],
+                    &valid_links,
+                    opened_records,
+                    opened_by_ref,
+                    any_sig_failed_by_idx,
+                    body_result_by_idx,
+                    &entitled_revocations_by_target,
+                    root_auth,
+                    &succ,
+                    &shown_times_by_ref,
+                ),
+            }
         };
         if finding.result == "ok" {
             authority_ok_by_idx[rec_idx] = true;
@@ -1811,6 +1865,7 @@ pub(crate) fn compute_authority_findings(
         let seal_rec = &opened_records[seal_idx];
         if !seal_rec.all_sigs_ok
             || body_result_by_idx[seal_idx] != "ok"
+            || def_auth_by_idx[seal_idx] != DefAuthStatus::Authenticated
             || seal_rec.kind_path().as_deref() != Some(KIND_EPOCH_SEAL)
         {
             continue;
@@ -2008,11 +2063,9 @@ fn evaluate_link_record(
     }
 
     // Bullet 2: With `parent` — apply Rows 1–4, else `failed / not_covered / null` (`A5` §5).
-    if let Some(this_node) = parse_link_node(rec, suite) {
-        let parent_ref = this_node
-            .parent
-            .clone()
-            .expect("has_parent_field was checked");
+    if let Some(this_node) = parse_link_node(rec, suite)
+        && let Some(parent_ref) = this_node.parent.clone()
+    {
         let final_step = StepInfo {
             rec_ref: &this_node.rec_ref,
             issuer: &this_node.issuer,
@@ -2497,7 +2550,10 @@ fn evaluate_ordinary_record_for_signer(
                 Some((rec, rec_time)),
             ) {
                 LineageWalk::FullCandidate(chain) => {
-                    let last_ref = &chain.last().unwrap().rec_ref;
+                    let Some(last_link) = chain.last() else {
+                        continue;
+                    };
+                    let last_ref = &last_link.rec_ref;
                     match evaluate_steps_against_endings(
                         &chain,
                         &final_step,

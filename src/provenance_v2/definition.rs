@@ -44,6 +44,101 @@ fn classify_pattern(pat: &str) -> PatternHint {
     }
 }
 
+/// Value-based suite enforcement for arbitrary non-base definition `pattern` fields
+/// outside `Checkpoint.body.crossSuiteCitations[*].{chain,root,seal}` (A12 §5.1).
+/// Rejects foreign hash tags/lengths on typed refs, cross-chain refs, key IDs, and
+/// known hash-tagged digests regardless of how a custom definition wrote its regex.
+fn custom_pattern_value_matches_suite(s: &str, suite: Suite) -> bool {
+    let hash_alg = suite.hash_alg();
+    let is_lower_hex_nonempty = |hex: &str| {
+        !hex.is_empty()
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let is_tag = |tag: &str| {
+        !tag.is_empty()
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let is_alg_segment = |seg: &str| {
+        !seg.is_empty()
+            && seg.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+    };
+
+    // 1. Cross-chain ref: `chain:evidence:<hash>:<hex>/(bytes|evidence|event):<hash>:<hex>`
+    if let Some(rest) = s.strip_prefix("chain:")
+        && let Some((lhs, rhs)) = rest.split_once('/')
+        && let Some(lhs_after) = lhs.strip_prefix("evidence:")
+        && let Some((l_hash, l_hex)) = lhs_after.split_once(':')
+        && is_tag(l_hash)
+        && is_lower_hex_nonempty(l_hex)
+        && let Some((r_prefix, r_after)) = rhs.split_once(':')
+        && matches!(r_prefix, "bytes" | "evidence" | "event")
+        && let Some((r_hash, r_hex)) = r_after.split_once(':')
+        && is_tag(r_hash)
+        && is_lower_hex_nonempty(r_hex)
+    {
+        return l_hash == hash_alg.tag()
+            && l_hex.len() == hash_alg.hex_len()
+            && r_hash == hash_alg.tag()
+            && r_hex.len() == hash_alg.hex_len();
+    }
+
+    // 2. Typed ref (with optional `#...` suffix): `(bytes|evidence|event):<hash>:<hex>(#.*)?`
+    if let Some((prefix, rest)) = s.split_once(':')
+        && matches!(prefix, "bytes" | "evidence" | "event")
+    {
+        let main_part = rest.split_once('#').map_or(rest, |(left, _)| left);
+        if let Some((h_tag, hex)) = main_part.split_once(':')
+            && is_tag(h_tag)
+            && is_lower_hex_nonempty(hex)
+        {
+            return h_tag == hash_alg.tag() && hex.len() == hash_alg.hex_len();
+        }
+    }
+
+    // 3. Key ID: `key:<alg>:<hash>:<hex>`
+    if let Some(rest) = s.strip_prefix("key:") {
+        let mut parts = rest.split(':');
+        if let (Some(alg), Some(h_tag), Some(hex), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && is_alg_segment(alg)
+            && is_tag(h_tag)
+            && is_lower_hex_nonempty(hex)
+        {
+            return is_keyid_for_suite(s, suite);
+        }
+    }
+
+    // 4. Known hash-tagged digest: `<known_hash>:<hex{16,}>`
+    if let Some((h_tag, hex)) = s.split_once(':')
+        && matches!(
+            h_tag,
+            "sha1"
+                | "md5"
+                | "sha256"
+                | "sha384"
+                | "sha512"
+                | "sha3-256"
+                | "sha3-384"
+                | "sha3-512"
+                | "blake2b"
+                | "blake2s"
+                | "blake3"
+        )
+        && hex.len() >= 16
+        && is_lower_hex_nonempty(hex)
+    {
+        return DigestBytes::parse_tagged(s, hash_alg).is_some();
+    }
+
+    true
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ForeignHashScope {
     /// Standard suite-locked validation: foreign hash tags are rejected.
@@ -54,10 +149,10 @@ enum ForeignHashScope {
     /// Direct `Checkpoint.body.crossSuiteCitations` array: its items enter the
     /// citation object scope.
     CheckpointCitationsArray,
-    /// Direct `Checkpoint.body.crossSuiteCitations[*]` object: its direct scalar
-    /// fields permit foreign hash tags per A12 §5.1.
+    /// Direct `Checkpoint.body.crossSuiteCitations[*]` object: only its direct
+    /// `chain`, `root`, and `seal` scalar fields permit foreign hash tags per A12 §5.1.
     CheckpointCitationItem,
-    /// Direct scalar field value inside `Checkpoint.body.crossSuiteCitations[*]`.
+    /// Direct `chain`/`root`/`seal` scalar field inside `Checkpoint.body.crossSuiteCitations[*]`.
     CheckpointCitationField,
 }
 
@@ -806,7 +901,11 @@ fn validate_value(
                     return false;
                 }
                 match hint {
-                    PatternHint::Plain => {}
+                    PatternHint::Plain => {
+                        if !allow_foreign_hash && !custom_pattern_value_matches_suite(s, suite) {
+                            return false;
+                        }
+                    }
                     PatternHint::Timestamp => {
                         if parse_rfc3339_instant(s, Some(9), false).is_none() {
                             return false;
@@ -926,7 +1025,9 @@ fn validate_value(
                         ForeignHashScope::CheckpointBodyRoot if k == "crossSuiteCitations" => {
                             ForeignHashScope::CheckpointCitationsArray
                         }
-                        ForeignHashScope::CheckpointCitationItem => {
+                        ForeignHashScope::CheckpointCitationItem
+                            if matches!(k.as_str(), "chain" | "root" | "seal") =>
+                        {
                             ForeignHashScope::CheckpointCitationField
                         }
                         _ => ForeignHashScope::Forbidden,

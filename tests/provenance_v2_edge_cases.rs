@@ -73,6 +73,40 @@ static LEGACY_DEFS: LazyLock<LegacyDefs> = LazyLock::new(|| {
     }
 });
 
+fn legacy_opts_without(excluded_kind: &str) -> VerifyOptions {
+    let mut index = BTreeMap::new();
+    let mut kind_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    for (k, r) in &LEGACY_DEFS.index {
+        if k == excluded_kind {
+            continue;
+        }
+        index.insert(k.clone(), r.clone());
+    }
+    let excluded_file_key = excluded_kind.replace('/', "__");
+    let mut opts = VerifyOptions {
+        suite: Suite::LegacyV2Sha256,
+        ..Default::default()
+    };
+    for (fk, raw) in &LEGACY_DEFS.blobs {
+        if *fk == excluded_file_key {
+            continue;
+        }
+        opts.insert_installed_definition_bytes(raw.clone());
+        let kind_path = fk.replace("__", "/");
+        kind_blobs.push((kind_path, raw.clone()));
+    }
+    let idx_bytes = serde_json::to_vec(&index).expect("serialize filtered legacy index");
+    let file_refs: Vec<(&str, &[u8])> = kind_blobs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    opts.base_definitions = Some(
+        BaseDefinitions::from_index_and_files(&idx_bytes, &file_refs)
+            .expect("filtered legacy base definitions valid"),
+    );
+    opts
+}
+
 fn legacy_opts() -> VerifyOptions {
     let mut opts = VerifyOptions {
         suite: Suite::LegacyV2Sha256,
@@ -627,33 +661,11 @@ fn unpinned_layer1_layer2_and_layer3_codes() {
     let other = TestKey::from_seed(22);
 
     // Custom minimal carried definitions for SessionOpened and SessionClosed so §6.1 Step 3 passes
-    // cleanly without inspecting base definition internals, exercising Step 4 (`session_differs_from_body`).
-    let (session_opened_schema_ref, session_opened_def_blob) = make_blob(&json!({
-        "format": "r5e.kind-definition/v1",
-        "kind": "provenance.r5e.io/v2/SessionOpened",
-        "schema": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["session"],
-            "properties": {
-                "session": {"type": "string"}
-            }
-        }
-    }));
-    let (session_closed_schema_ref, session_closed_def_blob) = make_blob(&json!({
-        "format": "r5e.kind-definition/v1",
-        "kind": "provenance.r5e.io/v2/SessionClosed",
-        "schema": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["session"],
-            "properties": {
-                "session": {"type": "string"}
-            }
-        }
-    }));
-    let epoch_seal_schema_ref =
-        "bytes:sha256:b0867d96e6bc35395dc0d78b8514cefe051d986a0f53f843d040918db4a5a5ad";
+    // Use the frozen legacy SHA-256 base definitions for SessionOpened, SessionClosed, and EpochSeal
+    // so Step 4 (`session_differs_from_body`) executes cleanly under pinned base definitions.
+    let session_opened_schema_ref = base_schema_ref("provenance.r5e.io/v2/SessionOpened");
+    let session_closed_schema_ref = base_schema_ref("provenance.r5e.io/v2/SessionClosed");
+    let epoch_seal_schema_ref = base_schema_ref("provenance.r5e.io/v2/EpochSeal");
 
     let (prof_ref, prof_blob) = make_profile(
         json!({
@@ -783,7 +795,9 @@ fn unpinned_layer1_layer2_and_layer3_codes() {
         "capturedAt": "2026-11-10T00:00:00Z",
         "session": "session:envelope-closed",
         "body": {
-            "session": "session:three"
+            "session": "session:three",
+            "outcome": "completed",
+            "through": []
         }
     });
     let (sess_closed_ref, rec_unreadable_prof) =
@@ -854,8 +868,6 @@ fn unpinned_layer1_layer2_and_layer3_codes() {
             rec_seal_uncarried_ev,
         ],
         vec![
-            session_opened_def_blob,
-            session_closed_def_blob,
             prof_blob,
             json!({"ref": bad_prof_ref, "base64": STANDARD.encode(bad_prof_bytes)}),
             json!({"ref": bad_manifest_ref, "base64": STANDARD.encode(bad_manifest_bytes)}),
@@ -1231,10 +1243,8 @@ fn publications_multiple_versions_failed_publisher_sig_and_second_seal() {
     let publisher = TestKey::from_seed(41);
     let issuer = TestKey::from_seed(42);
 
-    let def_pub_schema_ref =
-        "bytes:sha256:a29219a754d9733dd402c8a58eea0dfa8c85a2ce588065e19a29e5459e760ccc";
-    let seal_schema_ref =
-        "bytes:sha256:b0867d96e6bc35395dc0d78b8514cefe051d986a0f53f843d040918db4a5a5ad";
+    let def_pub_schema_ref = base_schema_ref("provenance.r5e.io/v2/DefinitionPublished");
+    let seal_schema_ref = base_schema_ref("provenance.r5e.io/v2/EpochSeal");
 
     // Two distinct valid definitions for `custom.example.io/v1/Note`
     let (def1_ref, def1_blob) = make_blob(&json!({
@@ -5387,9 +5397,10 @@ fn a6_start_stream_rows_1_to_10_unpinned_codes_and_stream_matching() {
         ("failed", "invalid_start_record", None)
     );
 
-    // 3. Row 6 (`unverified_start_record`): incomplete `body` (`missing_definition`) and incomplete `signature` (`missing_key`).
+    // 3. Row 6 (`unverified_start_record`): incomplete `signature` (`key_not_carried` when boot key omitted)
+    //    and pinned `schemaRef` fails closed with `core_definition_mismatch` -> `invalid_start_record` if altered.
     let unknown_cs_sref = bytes_ref_of(b"uninstalled-chain-started-def");
-    let (cs_missing_def_ref, cs_missing_def_rec) = make_signed_record(
+    let (cs_bad_def_ref, cs_bad_def_rec) = make_signed_record(
         &json!({
             "apiVersion": "provenance.r5e.io/v2",
             "kind": "ChainStarted",
@@ -5405,9 +5416,9 @@ fn a6_start_stream_rows_1_to_10_unpinned_codes_and_stream_matching() {
         }),
         &[&boot],
     );
-    let rep_row6a = verify_bundle_value(
+    let rep_bad_def = verify_bundle_value(
         &empty_bundle_with(
-            vec![p_rec.clone(), cs_missing_def_rec],
+            vec![p_rec.clone(), cs_bad_def_rec],
             vec![],
             vec![pub_key.key_json(), boot.key_json()],
             vec![],
@@ -5415,7 +5426,52 @@ fn a6_start_stream_rows_1_to_10_unpinned_codes_and_stream_matching() {
         ),
         &opts,
     );
-    let f_row6a = find_check_finding(&rep_row6a, &cs_missing_def_ref, "start").unwrap();
+    assert_eq!(
+        find_check_finding(&rep_bad_def, &cs_bad_def_ref, "body")
+            .unwrap()
+            .code,
+        "core_definition_mismatch"
+    );
+    assert_eq!(
+        find_check_finding(&rep_bad_def, &cs_bad_def_ref, "start")
+            .unwrap()
+            .code,
+        "invalid_start_record"
+    );
+    let (cs_missing_key_ref, cs_missing_key_rec) = make_signed_record(
+        &json!({
+            "apiVersion": "provenance.r5e.io/v2",
+            "kind": "ChainStarted",
+            "schemaRef": cs_sref,
+            "profileRef": dummy_prof_ref,
+            "issuer": boot.keyid,
+            "actor": "actor:boot",
+            "stream": "urn:r5e:stream:acme:start",
+            "seq": 1,
+            "previous": null,
+            "capturedAt": "2026-11-12T01:03:00Z",
+            "body": {
+                "deployment": "acme",
+                "bootstrap": boot.keyid,
+                "bootstrapKey": {"algorithm": "ed25519", "bytes": STANDARD.encode(boot.pk)},
+                "publication": p_ref,
+                "publisher": pub_key.keyid,
+                "definitions": full_defs
+            }
+        }),
+        &[&boot],
+    );
+    let rep_row6a = verify_bundle_value(
+        &empty_bundle_with(
+            vec![p_rec.clone(), cs_missing_key_rec],
+            vec![],
+            vec![pub_key.key_json()],
+            vec![],
+            vec![],
+        ),
+        &opts,
+    );
+    let f_row6a = find_check_finding(&rep_row6a, &cs_missing_key_ref, "start").unwrap();
     assert_eq!(
         (
             &f_row6a.result[..],
@@ -6004,14 +6060,13 @@ fn a6_deployment_rows_11_to_19_fork_tiebreak_and_a5_feeding() {
     );
 
     // Row 16 (`C.start == incomplete` while `Deployment`'s own body + sigs are `ok`):
-    // Give `ChainStarted` an uncarried `schemaRef` (`definition_not_available` -> `C.body == incomplete` -> `C.start == incomplete`),
-    // while `boot` and `root1` ARE in `bundle.keys` and `Deployment` uses the bundled `Deployment` schemaRef!
-    let uncarried_cs_sref = bytes_ref_of(b"uncarried-chain-started-def");
+    // Omit legacy `ChainStarted` definition bytes from reader options (while `C.schemaRef == cs_sref`
+    // matches the frozen SHA-256 digest -> `C.body == incomplete / definition_not_available` -> `C.start == incomplete`).
     let (cs_unverified_ref, cs_unverified_rec) = make_signed_record(
         &json!({
             "apiVersion": "provenance.r5e.io/v2",
             "kind": "ChainStarted",
-            "schemaRef": uncarried_cs_sref,
+            "schemaRef": cs_sref,
             "profileRef": dummy_prof_ref,
             "issuer": boot.keyid,
             "actor": "actor:boot",
@@ -6054,7 +6109,7 @@ fn a6_deployment_rows_11_to_19_fork_tiebreak_and_a5_feeding() {
         }),
         &[&boot, &root1],
     );
-    let mut row16_opts = legacy_opts();
+    let mut row16_opts = legacy_opts_without("provenance.r5e.io/v2/ChainStarted");
     row16_opts.trusted_publishers.insert(pub_key.keyid.clone());
     row16_opts.trusted_chain = Some(dep_on_unverified_ref.clone());
     let rep_row16 = verify_bundle_value(
@@ -6336,8 +6391,8 @@ fn a6_cli_and_wasm_options_validation_and_canonical_start_output() {
         .unwrap();
     assert_eq!(out_min3.status.code(), Some(3));
 
-    // CLI `--root` alias works identically to `--trusted-root`:
-    let root_dir = active_cases_dir().join("valid-trusted-root-no-start-stream-ml-dsa-87");
+    // CLI `--root` alias paired with `--chain` (Ruling 2: `--trusted-root` requires `--trusted-chain` under `cnsa2-v1`):
+    let root_dir = active_cases_dir().join("valid-trusted-chain-with-pinned-root-ml-dsa-87");
     let root_meta: Value =
         serde_json::from_slice(&fs::read(root_dir.join("case.json")).unwrap()).unwrap();
     let root_expected: Value =
@@ -6352,6 +6407,7 @@ fn a6_cli_and_wasm_options_validation_and_canonical_start_output() {
             "--trusted-publisher",
             root_meta["trustedPublishers"][0].as_str().unwrap(),
         ])
+        .args(["--chain", root_meta["trustedChain"].as_str().unwrap()])
         .args(["--root", root_meta["trustedRoots"][0].as_str().unwrap()])
         .output()
         .unwrap();
@@ -6359,16 +6415,12 @@ fn a6_cli_and_wasm_options_validation_and_canonical_start_output() {
     let root_cli_rep: Value = serde_json::from_slice(&out_root_alias.stdout).unwrap();
     assert_eq!(root_cli_rep, root_expected);
 
-    // 3. CLI mutual exclusion & invalid option values MUST exit `2`:
+    // 3. CLI Ruling 2 & invalid option values MUST exit `2`:
     let dummy_keyid = format!("key:ml-dsa-87:sha384:{}", "a".repeat(96));
     let invalid_cli_arg_sets: Vec<Vec<&str>> = vec![
-        vec![
-            "--trusted-root",
-            &dummy_keyid,
-            "--trusted-chain",
-            trusted_chain,
-        ],
-        vec!["--root", &dummy_keyid, "--chain", trusted_chain],
+        vec!["--trusted-root", &dummy_keyid],
+        vec!["--root", &dummy_keyid],
+        vec!["--establish-authority"],
         vec!["--establish-authority", "--trusted-chain", trusted_chain],
         vec!["--trusted-chain", "not-an-evidence-ref"],
         vec!["--trusted-chain", trusted_chain, "--chain", trusted_chain],
@@ -6416,8 +6468,9 @@ fn a6_cli_and_wasm_options_validation_and_canonical_start_output() {
     );
 
     for bad_wasm_opts in [
+        json!({"trustedRoots": []}),
         json!({"trustedRoots": [], "trustedChain": trusted_chain}),
-        json!({"trustedRoots": [dummy_keyid], "trustedChain": trusted_chain}),
+        json!({"trustedRoots": [dummy_keyid]}),
         json!({"trustedChain": "evidence:sha384:UPPERCASE"}),
         json!({"minStartSeq": 1}),
         json!({"minStartSeq": 0}),
@@ -8093,13 +8146,12 @@ fn a6_slice2_root_change_approval_rows_a1_to_a15_and_late_bound_seals() {
         )
     );
 
-    // A6 (`R` body `incomplete` via uncarried definition blob -> `unverified_start_record` with `about = rc_unver_ref`)!
-    let uncarried_rc_sref = bytes_ref_of(b"uncarried-rc-def");
+    // A6 (`R` body `incomplete` via omitted legacy `RootsChanged` definition bytes -> `unverified_start_record` with `about = rc_unver_ref`)!
     let (rc_unver_ref, rc_unver_rec) = make_signed_record(
         &json!({
             "apiVersion": "provenance.r5e.io/v2",
             "kind": "RootsChanged",
-            "schemaRef": uncarried_rc_sref,
+            "schemaRef": rc_sref,
             "profileRef": dummy_prof_ref,
             "issuer": r1.keyid,
             "actor": "actor:r1",
@@ -8141,6 +8193,8 @@ fn a6_slice2_root_change_approval_rows_a1_to_a15_and_late_bound_seals() {
         }),
         &[&r1, &alice_k],
     );
+    let mut opts_a6 = legacy_opts_without("provenance.r5e.io/v2/RootsChanged");
+    opts_a6.trusted_publishers = opts.trusted_publishers.clone();
     let rep_a6 = verify_bundle_value(
         &empty_bundle_with(
             vec![
@@ -8155,7 +8209,7 @@ fn a6_slice2_root_change_approval_rows_a1_to_a15_and_late_bound_seals() {
             vec![],
             vec![],
         ),
-        &opts,
+        &opts_a6,
     );
     let f_app_a6 = find_check_finding(&rep_a6, &app_a6_ref, "start").unwrap();
     assert_eq!(
@@ -10068,7 +10122,7 @@ fn a7_multi_signer_ordinary_kind_under_trusted_roots() {
     }));
 
     let mut defs_list = make_full_definitions_list();
-    defs_list.push(json!({"kind": dual_kind, "schemaRef": dual_sref}));
+    defs_list.push(json!({"kind": dual_kind, "definition": dual_sref}));
     defs_list.sort_by(|a, b| a["kind"].as_str().cmp(&b["kind"].as_str()));
 
     let dummy_prof_ref = bytes_ref_of(b"a7-multisig-prof");

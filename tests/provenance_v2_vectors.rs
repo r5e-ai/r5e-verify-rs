@@ -33,8 +33,8 @@ fn all_provenance_v2_vector_cases_match_expected_reports() {
 
     assert_eq!(
         entries.len(),
-        65,
-        "expected exactly 65 A12 r5e.suite/cnsa2-v1 conformance vector directories"
+        84,
+        "expected exactly 84 A12 r5e.suite/cnsa2-v1 conformance vector directories"
     );
 
     let mut failures = Vec::new();
@@ -67,6 +67,13 @@ fn all_provenance_v2_vector_cases_match_expected_reports() {
             for p in pubs {
                 if let Some(s) = p.as_str() {
                     opts.trusted_publishers.insert(s.to_string());
+                }
+            }
+        }
+        if let Some(endorsers) = case_meta.get("r5eEndorsers").and_then(Value::as_array) {
+            for e in endorsers {
+                if let Some(s) = e.as_str() {
+                    opts.r5e_endorsers.insert(s.to_string());
                 }
             }
         }
@@ -116,6 +123,9 @@ fn all_provenance_v2_vector_cases_match_expected_reports() {
             }
             if let Some(pubs) = case_meta.get("trustedPublishers") {
                 ffi_opts.insert("trustedPublishers".into(), pubs.clone());
+            }
+            if let Some(endorsers) = case_meta.get("r5eEndorsers") {
+                ffi_opts.insert("r5eEndorsers".into(), endorsers.clone());
             }
             if let Some(roots) = case_meta.get("trustedRoots") {
                 ffi_opts.insert("trustedRoots".into(), roots.clone());
@@ -344,4 +354,54 @@ fn nist_acvp_ml_dsa_87_sigver_vectors_pass() {
     assert_eq!(total, 30, "expected 30 upstream NIST ACVP sigVer cases");
     assert_eq!(passed_count, 6, "expected 6 positive ACVP cases");
     assert_eq!(failed_count, 24, "expected 24 negative ACVP cases");
+}
+
+#[test]
+fn wycheproof_ml_dsa_87_verify_vectors_pass() {
+    use r5e_verify_rs::provenance_v2::crypto::verify_ml_dsa_87_with_context;
+
+    let wp_path = vectors_root_dir()
+        .join("vectors")
+        .join("wycheproof-ml-dsa-87-verify.json");
+    let doc: Value = serde_json::from_slice(&fs::read(&wp_path).expect("read Wycheproof vectors"))
+        .expect("parse Wycheproof vectors");
+    assert_eq!(doc["algorithm"], "ML-DSA-87");
+
+    let mut total = 0usize;
+    let mut valid_count = 0usize;
+    let mut invalid_count = 0usize;
+
+    for group in doc["testGroups"].as_array().expect("testGroups") {
+        let pk = decode_hex_bytes(group["publicKey"].as_str().expect("publicKey"));
+        for tc in group["tests"].as_array().expect("tests") {
+            let tc_id = tc["tcId"].as_u64().expect("tcId");
+            let expected = match tc["result"].as_str().expect("result") {
+                "valid" => true,
+                "invalid" => false,
+                other => panic!("unexpected Wycheproof result '{other}' on tcId={tc_id}"),
+            };
+            let msg = decode_hex_bytes(tc["msg"].as_str().expect("msg"));
+            let sig = decode_hex_bytes(tc["sig"].as_str().expect("sig"));
+            let ctx = decode_hex_bytes(tc.get("ctx").and_then(Value::as_str).unwrap_or(""));
+
+            let actual = verify_ml_dsa_87_with_context(&pk, &sig, &msg, &ctx);
+            assert_eq!(
+                actual,
+                expected,
+                "Wycheproof ML-DSA-87 verify mismatch on tcId={tc_id} (flags={:?}, comment={:?})",
+                tc.get("flags"),
+                tc.get("comment")
+            );
+            total += 1;
+            if expected {
+                valid_count += 1;
+            } else {
+                invalid_count += 1;
+            }
+        }
+    }
+
+    assert_eq!(total, 42, "expected 42 upstream C2SP Wycheproof cases");
+    assert_eq!(valid_count, 14, "expected 14 valid Wycheproof cases");
+    assert_eq!(invalid_count, 28, "expected 28 invalid Wycheproof cases");
 }

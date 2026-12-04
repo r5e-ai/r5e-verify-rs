@@ -11,8 +11,9 @@ pub mod wire_schema;
 use authority::RootAuthority;
 use canonical::{
     MAX_SAFE_INT, bytes_ref_for, decode_base64, decode_strict_base64, encode_canonical_json,
-    evidence_ref_for, is_bytes_ref_for, is_evidence_ref_for, is_lower_hex_96, parse_canonical_json,
-    parse_keyid, parse_typed_ref, parse_v2_integer, strict_json_parse,
+    evidence_ref_for, is_bytes_ref_for, is_event_ref_for, is_evidence_ref_for, is_keyid_for_hash,
+    is_lower_hex_96, parse_canonical_json, parse_keyid, parse_typed_ref, parse_v2_integer,
+    strict_json_parse,
 };
 use crypto::{
     DSSE_PAYLOAD_TYPE_V2, compute_keyid_for_suite, dsse_pae, merkle_root_for,
@@ -83,22 +84,38 @@ impl Finding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportDefinition {
+    pub kind: String,
+    pub r5e_endorsed: bool,
+    pub r5e_endorsement_ref: Option<String>,
+    pub schema_ref: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub format: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub start: Option<StartSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub definitions: Vec<ReportDefinition>,
     pub summary: Summary,
     pub findings: Vec<Finding>,
 }
 
 impl Report {
     pub fn from_findings(findings: Vec<Finding>) -> Self {
-        Self::from_findings_and_start(findings, None)
+        Self::from_findings_start_and_definitions(findings, None, Vec::new())
     }
 
-    pub fn from_findings_and_start(
+    pub fn from_findings_and_start(findings: Vec<Finding>, start: Option<StartSummary>) -> Self {
+        Self::from_findings_start_and_definitions(findings, start, Vec::new())
+    }
+
+    pub fn from_findings_start_and_definitions(
         mut findings: Vec<Finding>,
         start: Option<StartSummary>,
+        mut definitions: Vec<ReportDefinition>,
     ) -> Self {
         findings.sort_by(|a, b| {
             a.layer
@@ -114,6 +131,12 @@ impl Report {
                         .cmp(b.about.as_deref().unwrap_or("").as_bytes())
                 })
                 .then_with(|| a.result.as_bytes().cmp(b.result.as_bytes()))
+        });
+        definitions.sort_by(|a, b| {
+            a.kind
+                .as_bytes()
+                .cmp(b.kind.as_bytes())
+                .then_with(|| a.schema_ref.as_bytes().cmp(b.schema_ref.as_bytes()))
         });
 
         let mut ok = 0usize;
@@ -131,6 +154,7 @@ impl Report {
         Self {
             format: REPORT_FORMAT_V2.to_string(),
             start,
+            definitions,
             summary: Summary {
                 ok,
                 failed,
@@ -170,10 +194,149 @@ impl Report {
     }
 }
 
-/// Base definition documents loaded as raw bytes and matched by `bytes:<hash>:` digest.
+/// Per-record definition authentication status:
+/// - `core.r5e.io/*` and `provenance.r5e.io/*` MUST match their frozen built-in suite definitions.
+/// - Non-base extension kinds require either a namespace-scoped trusted `DefinitionPublished` or a
+///   reader-installed definition pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefAuthStatus {
+    /// Pinned base kind matches frozen built-in digest, OR non-base extension authenticated via
+    /// trusted namespace-scoped `DefinitionPublished` or reader-installed definition.
+    Authenticated,
+    /// Record in reserved `core.r5e.io/*` or `provenance.r5e.io/*` namespace whose `schemaRef`
+    /// does not match the frozen built-in definition for the active suite.
+    CoreMismatch,
+    /// Non-base extension record not authenticated and `publication` failed.
+    Failed,
+    /// Non-base extension record not authenticated and `publication` is incomplete.
+    Incomplete,
+}
+
+pub(crate) fn is_reserved_base_namespace(kind_path: &str) -> bool {
+    kind_path.starts_with("core.r5e.io/") || kind_path.starts_with("provenance.r5e.io/")
+}
+
+/// Frozen pre-A12 `legacy-v2-sha256` base definition digests for the 28 base kinds
+/// (used only when explicitly opting in via `--suite-profile legacy-v2-sha256` or `--profile r5e-api`).
+const LEGACY_BASE_REFS: [(&str, &str); 28] = [
+    (
+        "core.r5e.io/v1/Artifact",
+        "bytes:sha256:c0245e19bae4ad88907b86a9b714fb5b1d2359b600c6409a676c199d643e4dd4",
+    ),
+    (
+        "core.r5e.io/v1/KindDefinition",
+        "bytes:sha256:c3d3d2feea558830c84b144179bce1ec045011b417e5d80548fd06e801ed3be4",
+    ),
+    (
+        "provenance.r5e.io/v2/Badge",
+        "bytes:sha256:47de1ec5b6251304b14c43433b8208035a40733bfa8daeeb5ca00ba08c08df5f",
+    ),
+    (
+        "provenance.r5e.io/v2/ChainStarted",
+        "bytes:sha256:8a2095f031e761d5dd606fdea9f1d6a5e4ca4c46860c621c2d7a51f3f3c3feb5",
+    ),
+    (
+        "provenance.r5e.io/v2/Checkpoint",
+        "bytes:sha256:9b8cb0bd2245e80fee471a9fdc1083affd78cad61aaffd3b4a1a238745f8d820",
+    ),
+    (
+        "provenance.r5e.io/v2/DefinitionPublished",
+        "bytes:sha256:3e83debc49b46aa26838559d0f33ba0fd225d305b792a20666f05716e0b209c9",
+    ),
+    (
+        "provenance.r5e.io/v2/Deployment",
+        "bytes:sha256:f1f731b69ef1b43e56f7818ec19f0ba241dcb13e329810b28d5f726da4d11915",
+    ),
+    (
+        "provenance.r5e.io/v2/Disclosure",
+        "bytes:sha256:b6941f90f798d87a63ad1a22520f1e836b7ea69980cecafbe729378740928e68",
+    ),
+    (
+        "provenance.r5e.io/v2/Endorsement",
+        "bytes:sha256:db4c300394eb395309caf0a23fee82eb78486685e52c18ecad47a33ff03ca0b9",
+    ),
+    (
+        "provenance.r5e.io/v2/EpochSeal",
+        "bytes:sha256:b0867d96e6bc35395dc0d78b8514cefe051d986a0f53f843d040918db4a5a5ad",
+    ),
+    (
+        "provenance.r5e.io/v2/ModelCall",
+        "bytes:sha256:5b53d5dfadc42ed6c16fbd8cb1ac8759194240a67639abf2851032e3b44bd93c",
+    ),
+    (
+        "provenance.r5e.io/v2/ModelResponse",
+        "bytes:sha256:147086a8b72c753bbe3c89bf63f3d3796a3b82221fa6165fea861d3a81f4af29",
+    ),
+    (
+        "provenance.r5e.io/v2/Observation",
+        "bytes:sha256:382a10f48f2dd4f202b00c13459bce02bf243177e9f9ea1cfe14272b6542b157",
+    ),
+    (
+        "provenance.r5e.io/v2/PayloadDisposition",
+        "bytes:sha256:6c3afdfa4e5adb47188e5027ed671830a0e399e17705d97653e40cd5a637cce5",
+    ),
+    (
+        "provenance.r5e.io/v2/PolicyDecision",
+        "bytes:sha256:06fa7e3e4188200a1ee7668c544954cdad1e98f0a483e55b0b896d5a4f537ebf",
+    ),
+    (
+        "provenance.r5e.io/v2/Principal",
+        "bytes:sha256:1c7539a0ae25c2bc1b9175a5a933d2d26122e588d8a210caa6ea6777d9996a01",
+    ),
+    (
+        "provenance.r5e.io/v2/PublishedView",
+        "bytes:sha256:fd0f5356c43c275c61045d537b6b201fea38a154501eab3ec875a2190a0127fd",
+    ),
+    (
+        "provenance.r5e.io/v2/RetentionHold",
+        "bytes:sha256:37d3d08f778c42f62685938e82cf2f0a3d185e574777ac1a83f6a12191c3443c",
+    ),
+    (
+        "provenance.r5e.io/v2/RetentionHoldRelease",
+        "bytes:sha256:44e73b344f8c8b70ac5b73873c72dc9a0b35b7da6b2c841f870c3b093d145862",
+    ),
+    (
+        "provenance.r5e.io/v2/Revocation",
+        "bytes:sha256:04a0eb543161e1d7d45e08e6f838bad52002aa3345a95aa6a19963055311d524",
+    ),
+    (
+        "provenance.r5e.io/v2/RootChangeApproval",
+        "bytes:sha256:413277956c0e8e5ffa475a8c74abda264b4537653de2fcea93b3cb37ac4bc8db",
+    ),
+    (
+        "provenance.r5e.io/v2/RootsChanged",
+        "bytes:sha256:44f32d8799989c7d8eb8afd734a59d8cd186c2b83ccec241d5dbb1eff3a11d98",
+    ),
+    (
+        "provenance.r5e.io/v2/SessionClosed",
+        "bytes:sha256:5feb99a5d12b59e513b61c81b377f215d1b1ad57e939ec159c654894e5f973b7",
+    ),
+    (
+        "provenance.r5e.io/v2/SessionOpened",
+        "bytes:sha256:6d75de43a06d6e425759ef692b9bd5665e72c91ed5b2c2d7b4cb7df6048b4615",
+    ),
+    (
+        "provenance.r5e.io/v2/Succession",
+        "bytes:sha256:f21f17796139f30c78601ac2b6c21b0549455752b3892b17de1c86512b3348a3",
+    ),
+    (
+        "provenance.r5e.io/v2/ToolCall",
+        "bytes:sha256:753c8b79b6ace378f9bc6b899564881c48cbef6c048608a37b1c6f7e4246c975",
+    ),
+    (
+        "provenance.r5e.io/v2/ToolResult",
+        "bytes:sha256:837142723e7ba7e5195fd8ca23352d7cccfc83374d872c4bbae9fb76f3c271a7",
+    ),
+    (
+        "provenance.r5e.io/v2/Verification",
+        "bytes:sha256:c6f76239086b22fe24cd6a311de6a45c17c2bdda4fd68a9d505bf31f92257cb2",
+    ),
+];
+
 #[derive(Debug, Clone)]
 pub struct BaseDefinitions {
     index_refs: BTreeSet<String>,
+    by_kind: BTreeMap<String, String>,
     by_ref: BTreeMap<String, Vec<u8>>,
 }
 
@@ -189,6 +352,7 @@ impl BaseDefinitions {
             .ok_or_else(|| InputError("definitions/index.json must be an object".into()))?;
 
         let mut index_refs = BTreeSet::new();
+        let mut by_kind = BTreeMap::new();
         let mut default_alg: Option<HashAlg> = None;
         for (kind_path, ref_val) in idx_map {
             let r = ref_val.as_str().ok_or_else(|| {
@@ -200,6 +364,7 @@ impl BaseDefinitions {
                 default_alg = HashAlg::from_tag(tag);
             }
             index_refs.insert(r.to_string());
+            by_kind.insert(kind_path.clone(), r.to_string());
         }
         let fallback_alg = default_alg.unwrap_or(HashAlg::Sha384);
 
@@ -222,7 +387,11 @@ impl BaseDefinitions {
             by_ref.insert(computed, raw_bytes.to_vec());
         }
 
-        Ok(Self { index_refs, by_ref })
+        Ok(Self {
+            index_refs,
+            by_kind,
+            by_ref,
+        })
     }
 
     pub fn get_bytes(&self, schema_ref: &str) -> Option<&[u8]> {
@@ -240,6 +409,22 @@ impl BaseDefinitions {
 
     pub fn contains_index_ref(&self, r: &str) -> bool {
         self.index_refs.contains(r)
+    }
+
+    pub fn expected_ref_for_kind(&self, kind_path: &str) -> Option<&str> {
+        self.by_kind.get(kind_path).map(String::as_str)
+    }
+}
+
+fn base_ref_for_kind(kind_path: &str, suite: Suite) -> Option<&'static str> {
+    match suite {
+        Suite::Cnsa2V1 => DEFAULT_BASE_DEFINITIONS
+            .expected_ref_for_kind(kind_path)
+            .filter(|r| is_bytes_ref_for(r, HashAlg::Sha384)),
+        Suite::LegacyV2Sha256 => LEGACY_BASE_REFS
+            .iter()
+            .find(|(k, _)| *k == kind_path)
+            .map(|(_, r)| *r),
     }
 }
 
@@ -527,6 +712,7 @@ pub struct VerifyOptions {
     pub suite: Suite,
     pub trusted_profiles: BTreeSet<String>,
     pub trusted_publishers: BTreeSet<String>,
+    pub r5e_endorsers: BTreeSet<String>,
     pub trusted_roots: Option<BTreeSet<String>>,
     pub trusted_chain: Option<String>,
     pub min_start_seq: Option<u64>,
@@ -555,12 +741,41 @@ impl VerifyOptions {
         Ok(())
     }
 
-    /// Validates reader input invariants (`VERIFY-V2.md` §10 / `A6` §2.1 / `A9` §4 / `A12` §3.1).
+    pub fn add_r5e_endorser(&mut self, key_id: impl Into<String>) -> Result<(), InputError> {
+        let s = key_id.into();
+        if s.is_empty() || s.contains(['=', ' ', '\t', '\n', '\r']) {
+            return Err(InputError(format!("invalid r5e endorser key id '{s}'")));
+        }
+        self.r5e_endorsers.insert(s);
+        Ok(())
+    }
+
+    /// Validates reader input invariants (`VERIFY-V2.md` §10 / `A6` §2.1 / `A9` §4 / `A12` §3.1 & §4.2).
     pub fn validate(&self) -> Result<(), InputError> {
         for pub_spec in &self.trusted_publishers {
             parse_publisher_entry(pub_spec)?;
         }
-        if self.trusted_roots.is_some() && self.trusted_chain.is_some() {
+        for endorser in &self.r5e_endorsers {
+            if endorser.is_empty() || endorser.contains(['=', ' ', '\t', '\n', '\r']) {
+                return Err(InputError(format!(
+                    "invalid r5e endorser key id '{endorser}'"
+                )));
+            }
+        }
+        if self.suite.is_cnsa2_v1() {
+            if let Some(roots) = &self.trusted_roots {
+                if self.trusted_chain.is_none() {
+                    return Err(InputError(
+                        "trustedRoots requires trustedChain under r5e.suite/cnsa2-v1".into(),
+                    ));
+                }
+                if roots.is_empty() {
+                    return Err(InputError(
+                        "empty trustedRoots (--establish-authority) is not permitted under r5e.suite/cnsa2-v1; use trustedChain".into(),
+                    ));
+                }
+            }
+        } else if self.trusted_roots.is_some() && self.trusted_chain.is_some() {
             return Err(InputError(
                 "trustedRoots and trustedChain are mutually exclusive".into(),
             ));
@@ -780,6 +995,97 @@ fn body_violates_non_root_algorithm(kind_path: &str, body: &Value) -> bool {
     }
 }
 
+/// Enforces the active suite's hash tag and digest length across all top-level export
+/// bundle arrays except `records[].ref`, `records[].envelope.signatures[].keyid`, and
+/// `blobs[].ref` (which are isolated by Layer 1/2 `identity`, `signature`, and `content_hash`).
+fn top_level_export_arrays_match_suite(bundle: &Value, hash_alg: HashAlg) -> bool {
+    let is_exact = |s: &str| {
+        is_bytes_ref_for(s, hash_alg)
+            || is_evidence_ref_for(s, hash_alg)
+            || is_event_ref_for(s, hash_alg)
+    };
+    if let Some(seals) = bundle.get("seals").and_then(Value::as_array)
+        && !seals
+            .iter()
+            .all(|v| v.as_str().is_some_and(|s| is_evidence_ref_for(s, hash_alg)))
+    {
+        return false;
+    }
+    if let Some(cps) = bundle.get("checkpoints").and_then(Value::as_array)
+        && !cps
+            .iter()
+            .all(|v| v.as_str().is_some_and(|s| is_evidence_ref_for(s, hash_alg)))
+    {
+        return false;
+    }
+    if let Some(omissions) = bundle.get("omissions").and_then(Value::as_array)
+        && !omissions
+            .iter()
+            .all(|om| om.get("ref").and_then(Value::as_str).is_some_and(is_exact))
+    {
+        return false;
+    }
+    if let Some(keys) = bundle.get("keys").and_then(Value::as_array)
+        && !keys.iter().all(|k| {
+            k.get("keyid")
+                .and_then(Value::as_str)
+                .is_some_and(|s| is_keyid_for_hash(s, hash_alg))
+        })
+    {
+        return false;
+    }
+    if let Some(pub_proofs) = bundle.get("publicationProofs").and_then(Value::as_array)
+        && !pub_proofs.iter().all(|pp| {
+            pp.get("targetProfileRef")
+                .and_then(Value::as_str)
+                .is_some_and(|s| is_bytes_ref_for(s, hash_alg))
+                && pp
+                    .get("commitment")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| is_evidence_ref_for(s, hash_alg))
+                && pp
+                    .get("proofRef")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| is_bytes_ref_for(s, hash_alg))
+        })
+    {
+        return false;
+    }
+    if let Some(at) = bundle
+        .get("scope")
+        .and_then(|s| s.get("at"))
+        .and_then(Value::as_array)
+        && !at.iter().all(|e| {
+            e.get("event")
+                .and_then(Value::as_str)
+                .is_some_and(|s| is_evidence_ref_for(s, hash_alg))
+        })
+    {
+        return false;
+    }
+    if let Some(proofs) = bundle.get("proofs").and_then(Value::as_array)
+        && !proofs.iter().all(|p| {
+            p.get("record")
+                .and_then(Value::as_str)
+                .is_some_and(|s| is_evidence_ref_for(s, hash_alg))
+                && p.get("seal")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| is_evidence_ref_for(s, hash_alg))
+                && p.get("siblings")
+                    .and_then(Value::as_array)
+                    .is_some_and(|sibs| {
+                        sibs.iter().all(|sv| {
+                            sv.as_str()
+                                .is_some_and(|s| DigestBytes::parse_tagged(s, hash_alg).is_some())
+                        })
+                    })
+        })
+    {
+        return false;
+    }
+    true
+}
+
 /// Core pure verification entry point (`VERIFY-V2.md` §§3–9 + Amendment A12).
 pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
     let suite = opts.suite;
@@ -790,7 +1096,9 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
         .unwrap_or_else(|| default_base_definitions());
 
     // §3. The bundle
-    if !validate_wire_schema(WireSchemaKind::Export, bundle) {
+    if !validate_wire_schema(WireSchemaKind::Export, bundle)
+        || !top_level_export_arrays_match_suite(bundle, hash_alg)
+    {
         return Report::from_findings(vec![Finding::new(
             1,
             "bundle",
@@ -1219,11 +1527,17 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
         });
     }
 
-    // §6.2a Collect verified `DefinitionPublished` statements across opened records.
+    let publisher_trust = PublisherTrust::from_entries(&opts.trusted_publishers);
+
+    // §6.2a Collect verified `DefinitionPublished` statements across opened records whose
+    // own `body` passes validation and code-level Core 11 signer bindings.
+    // Any statement attempting to redefine a `core.r5e.io/*` or `provenance.r5e.io/*` kind away
+    // from the frozen built-in suite definition is ignored.
     let mut published_statements: Vec<PublishedStatement> = Vec::new();
     for rec in &opened_records {
         if rec.all_sigs_ok
             && rec.kind_path().as_deref() == Some("provenance.r5e.io/v2/DefinitionPublished")
+            && check_record_body(rec, base_defs, opts, &valid_blobs, suite).result == "ok"
             && let Some(defs) = rec
                 .payload
                 .get("body")
@@ -1235,6 +1549,9 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
                     entry.get("kind").and_then(Value::as_str),
                     entry.get("definition").and_then(Value::as_str),
                 ) {
+                    if is_reserved_base_namespace(k) && base_ref_for_kind(k, suite) != Some(d) {
+                        continue;
+                    }
                     published_statements.push(PublishedStatement {
                         pub_ref: rec.rec_ref.clone(),
                         issuer: rec.signers[0].clone(),
@@ -1263,28 +1580,30 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
     // of record ordering in `bundle.records`.
     let emit_profile_authority = opts.trusted_roots.is_none() && opts.trusted_chain.is_none();
     let mut body_result_by_idx: Vec<String> = Vec::with_capacity(opened_records.len());
+    let mut body_code_by_idx: Vec<String> = Vec::with_capacity(opened_records.len());
     let mut multi_sig_mismatch_by_idx: Vec<bool> = Vec::with_capacity(opened_records.len());
     for rec in &opened_records {
         // §6.1 & §6.2: `body` finding
         let body_finding = check_record_body(rec, base_defs, opts, &valid_blobs, suite);
         body_result_by_idx.push(body_finding.result.clone());
+        body_code_by_idx.push(body_finding.code.clone());
         findings.push(body_finding);
         multi_sig_mismatch_by_idx.push(has_multi_signer_count_mismatch(
             rec,
             base_defs,
             opts,
             &valid_blobs,
-            hash_alg,
+            suite,
         ));
     }
 
-    let publisher_trust = PublisherTrust::from_entries(&opts.trusted_publishers);
     let mut profile_bounds_ok_by_idx = vec![false; opened_records.len()];
     let mut authority_ok_by_idx = vec![false; opened_records.len()];
+    let mut def_auth_by_idx = vec![DefAuthStatus::Incomplete; opened_records.len()];
 
     for (rec_idx, rec) in opened_records.iter().enumerate() {
         // §6.2a & A6 §3 & A9 §4: `publication` finding
-        if let Some(cs_pub) = start::check_chain_started_publication(
+        let pub_finding = if let Some(cs_pub) = start::check_chain_started_publication(
             rec_idx,
             &opened_records,
             &opened_by_ref,
@@ -1292,14 +1611,46 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
             &body_result_by_idx,
             &publisher_trust,
         ) {
-            findings.push(cs_pub);
+            cs_pub
         } else {
-            findings.push(check_record_publication(
+            check_record_publication(
                 rec,
                 &published_statements,
                 &publisher_trust,
-            ));
-        }
+                &opts.r5e_endorsers,
+            )
+        };
+        let pub_res = pub_finding.result.clone();
+        findings.push(pub_finding);
+
+        let schema_ref = rec.payload.get("schemaRef").and_then(Value::as_str);
+        let kind_path = rec.kind_path();
+        let def_auth = if body_code_by_idx[rec_idx] == "core_definition_mismatch" {
+            DefAuthStatus::CoreMismatch
+        } else if let Some(kp) = kind_path
+            .as_deref()
+            .filter(|k| is_reserved_base_namespace(k))
+        {
+            if base_ref_for_kind(kp, suite) == schema_ref {
+                DefAuthStatus::Authenticated
+            } else {
+                DefAuthStatus::CoreMismatch
+            }
+        } else {
+            let is_installed_match = schema_ref.is_some_and(|sr| {
+                opts.installed_definitions
+                    .get(sr)
+                    .is_some_and(|b| bytes_ref_for(b, hash_alg) == sr)
+            });
+            if pub_res == "ok" || is_installed_match {
+                DefAuthStatus::Authenticated
+            } else if pub_res == "failed" {
+                DefAuthStatus::Failed
+            } else {
+                DefAuthStatus::Incomplete
+            }
+        };
+        def_auth_by_idx[rec_idx] = def_auth;
 
         // §6.3 / A6 §2.2: `profile_bounds` (and §6.3 `authority` when neither `trusted_roots`
         // nor `trusted_chain` is supplied)
@@ -1308,6 +1659,8 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
             &valid_blobs,
             &opts.trusted_profiles,
             emit_profile_authority,
+            body_result_by_idx[rec_idx] == "ok",
+            def_auth,
             suite,
             &mut findings,
         );
@@ -1619,7 +1972,17 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
             continue;
         }
 
-        let first_seq_i = first_seq.unwrap();
+        let Some(first_seq_i) = first_seq else {
+            findings.push(Finding::new(
+                3,
+                rec_ref,
+                "membership",
+                "failed",
+                "position_does_not_match_seal",
+                Some(seal_ref.to_string()),
+            ));
+            continue;
+        };
         let last_seq_opt = seal_body.get("lastSeq").and_then(parse_v2_integer);
         let root_digest_opt = seal_body
             .get("root")
@@ -1722,26 +2085,16 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
         &any_sig_failed_by_idx,
         &suite_failed_by_idx,
         &body_result_by_idx,
+        &def_auth_by_idx,
         &seal_covered_records,
         opts,
         suite,
     );
     findings.extend(start_eval.findings);
 
-    // §6.3a / §6.3b / A7 §3 / A12 §4: Authority from trusted roots (A5) or pinned chain (A6/A12).
-    let a5_qualifying_seal_refs = if opts.trusted_roots.is_some() {
-        authority::compute_authority_findings(
-            &opened_records,
-            &opened_by_ref,
-            &any_sig_failed_by_idx,
-            &body_result_by_idx,
-            &multi_sig_mismatch_by_idx,
-            &seal_covered_records,
-            &start_eval.trusted_roots_authority,
-            &mut authority_ok_by_idx,
-            &mut findings,
-        )
-    } else {
+    // §6.3a / §6.3b / A7 §3 / A12 §4: Authority from pinned chain (A6/A12, optionally narrowed by
+    // `--trusted-root`) or standalone trusted roots (explicit legacy opt-in only).
+    let a5_qualifying_seal_refs = if opts.trusted_chain.is_some() {
         match start_eval.pinned_outcome {
             PinnedChainOutcome::NotPinned => BTreeSet::new(),
             PinnedChainOutcome::Established(root_auth) => authority::compute_authority_findings(
@@ -1749,6 +2102,7 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
                 &opened_by_ref,
                 &any_sig_failed_by_idx,
                 &body_result_by_idx,
+                &def_auth_by_idx,
                 &multi_sig_mismatch_by_idx,
                 &seal_covered_records,
                 &root_auth,
@@ -1772,6 +2126,7 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
                     &opened_by_ref,
                     &any_sig_failed_by_idx,
                     &body_result_by_idx,
+                    &def_auth_by_idx,
                     &multi_sig_mismatch_by_idx,
                     &seal_covered_records,
                     &empty_auth,
@@ -1780,6 +2135,21 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
                 )
             }
         }
+    } else if opts.trusted_roots.is_some() {
+        authority::compute_authority_findings(
+            &opened_records,
+            &opened_by_ref,
+            &any_sig_failed_by_idx,
+            &body_result_by_idx,
+            &def_auth_by_idx,
+            &multi_sig_mismatch_by_idx,
+            &seal_covered_records,
+            &start_eval.trusted_roots_authority,
+            &mut authority_ok_by_idx,
+            &mut findings,
+        )
+    } else {
+        BTreeSet::new()
     };
 
     // §6.4 / §6.4a (`A7` §§4–5): Content, scoped legal holds, releases, and payload disposition.
@@ -1800,7 +2170,44 @@ pub fn verify_bundle_value(bundle: &Value, opts: &VerifyOptions) -> Report {
         &mut findings,
     );
 
-    Report::from_findings_and_start(findings, start_eval.report_start)
+    // Report visibility of non-base extension definition revisions and separate R5E endorsement
+    // claim (omitted when the bundle carries only base `core.r5e.io/*` & `provenance.r5e.io/*`
+    // records).
+    let mut ext_def_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    for rec in &opened_records {
+        if let (Some(kp), Some(sr)) = (
+            rec.kind_path(),
+            rec.payload.get("schemaRef").and_then(Value::as_str),
+        ) && !is_reserved_base_namespace(&kp)
+        {
+            ext_def_keys.insert((kp, sr.to_string()));
+        }
+    }
+    let report_definitions: Vec<ReportDefinition> = ext_def_keys
+        .into_iter()
+        .map(|(kind, schema_ref)| {
+            let r5e_ref = published_statements
+                .iter()
+                .find(|s| {
+                    opts.r5e_endorsers.contains(&s.issuer)
+                        && s.kind_path == kind
+                        && s.definition_ref == schema_ref
+                })
+                .map(|s| s.pub_ref.clone());
+            ReportDefinition {
+                kind,
+                r5e_endorsed: r5e_ref.is_some(),
+                r5e_endorsement_ref: r5e_ref,
+                schema_ref,
+            }
+        })
+        .collect();
+
+    Report::from_findings_start_and_definitions(
+        findings,
+        start_eval.report_start,
+        report_definitions,
+    )
 }
 
 fn has_multi_signer_count_mismatch(
@@ -1808,13 +2215,21 @@ fn has_multi_signer_count_mismatch(
     base_defs: &BaseDefinitions,
     opts: &VerifyOptions,
     valid_blobs: &BTreeMap<String, Vec<u8>>,
-    hash_alg: HashAlg,
+    suite: Suite,
 ) -> bool {
     let Some(schema_ref) = rec.payload.get("schemaRef").and_then(Value::as_str) else {
         return false;
     };
+    let Some(kind_path) = rec.kind_path() else {
+        return false;
+    };
+    if is_reserved_base_namespace(&kind_path)
+        && base_ref_for_kind(&kind_path, suite) != Some(schema_ref)
+    {
+        return false;
+    }
     let Some(def_bytes) =
-        obtain_definition_bytes(schema_ref, base_defs, opts, valid_blobs, hash_alg)
+        obtain_definition_bytes(&kind_path, schema_ref, base_defs, opts, valid_blobs, suite)
     else {
         return false;
     };
@@ -1825,17 +2240,41 @@ fn has_multi_signer_count_mismatch(
 }
 
 fn obtain_definition_bytes<'a>(
+    kind_path: &str,
     schema_ref: &str,
     base_defs: &'a BaseDefinitions,
     opts: &'a VerifyOptions,
     valid_blobs: &'a BTreeMap<String, Vec<u8>>,
-    hash_alg: HashAlg,
+    suite: Suite,
 ) -> Option<&'a [u8]> {
+    let hash_alg = suite.hash_alg();
     if !is_bytes_ref_for(schema_ref, hash_alg) {
         return None;
     }
-    if let Some(b) = base_defs.get_bytes(schema_ref) {
-        return Some(b);
+    if is_reserved_base_namespace(kind_path) {
+        if base_ref_for_kind(kind_path, suite) != Some(schema_ref) {
+            return None;
+        }
+        if suite.is_cnsa2_v1() {
+            return DEFAULT_BASE_DEFINITIONS.get_bytes(schema_ref);
+        }
+        // Opt-in `legacy-v2-sha256`: `schema_ref` already matches the frozen SHA-256 digest in
+        // `LEGACY_BASE_REFS`; obtain the hash-verified bytes from `base_defs`, `installed_definitions`,
+        // or `valid_blobs`.
+        if let Some(b) = base_defs.get_bytes(schema_ref) {
+            return Some(b);
+        }
+        if let Some(b) = opts.installed_definitions.get(schema_ref)
+            && bytes_ref_for(b, hash_alg) == schema_ref
+        {
+            return Some(b.as_slice());
+        }
+        if let Some(b) = valid_blobs.get(schema_ref)
+            && bytes_ref_for(b, hash_alg) == schema_ref
+        {
+            return Some(b.as_slice());
+        }
+        return None;
     }
     if let Some(b) = opts.installed_definitions.get(schema_ref)
         && bytes_ref_for(b, hash_alg) == schema_ref
@@ -1850,6 +2289,104 @@ fn obtain_definition_bytes<'a>(
     None
 }
 
+fn key_obj_derives_id(body: &Value, field: &str, expected_kid: &str, suite: Suite) -> bool {
+    let Some(obj) = body.get(field).and_then(Value::as_object) else {
+        return false;
+    };
+    let (Some(alg), Some(b64)) = (
+        obj.get("algorithm").and_then(Value::as_str),
+        obj.get("bytes").and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    let Some(raw) = decode_strict_base64(b64) else {
+        return false;
+    };
+    compute_keyid_for_suite(alg, &raw, suite).as_deref() == Some(expected_kid)
+}
+
+/// Code-level required signature count for the 11 interpreted core Provenance v2 kinds,
+/// enforced independently of any carried definition document.
+fn core_sig_count_ok(rec: &OpenedRecord, kind_path: &str, suite: Suite) -> bool {
+    let n = rec.signers.len();
+    match kind_path {
+        "provenance.r5e.io/v2/ChainStarted"
+        | "provenance.r5e.io/v2/RootsChanged"
+        | "provenance.r5e.io/v2/EpochSeal"
+        | "provenance.r5e.io/v2/Checkpoint"
+        | "provenance.r5e.io/v2/DefinitionPublished" => n == 1,
+        "provenance.r5e.io/v2/Deployment"
+        | "provenance.r5e.io/v2/RootChangeApproval"
+        | "provenance.r5e.io/v2/Succession"
+        | "provenance.r5e.io/v2/Badge" => n == 2,
+        "provenance.r5e.io/v2/Endorsement" => {
+            let has_parent = rec
+                .payload
+                .get("body")
+                .and_then(Value::as_object)
+                .is_some_and(|b| b.contains_key("parent"));
+            if has_parent || !suite.is_cnsa2_v1() {
+                n == 1
+            } else {
+                (1..=16).contains(&n)
+            }
+        }
+        "provenance.r5e.io/v2/Revocation" => {
+            if suite.is_cnsa2_v1() {
+                (1..=16).contains(&n)
+            } else {
+                n == 1
+            }
+        }
+        _ => true,
+    }
+}
+
+/// Code-level envelope signer position & key-derivation bindings for the 11 interpreted core
+/// Provenance v2 kinds, enforced independently of any definition document.
+fn core_signer_bindings_hold(rec: &OpenedRecord, kind_path: &str, suite: Suite) -> bool {
+    let Some(issuer) = rec.payload.get("issuer").and_then(Value::as_str) else {
+        return false;
+    };
+    if rec.signers.first().map(String::as_str) != Some(issuer) {
+        return false;
+    }
+    let body = &rec.payload["body"];
+    match kind_path {
+        "provenance.r5e.io/v2/ChainStarted" => {
+            body.get("bootstrap").and_then(Value::as_str) == Some(rec.signers[0].as_str())
+                && key_obj_derives_id(body, "bootstrapKey", &rec.signers[0], suite)
+        }
+        "provenance.r5e.io/v2/Deployment" => {
+            rec.signers.len() >= 2
+                && body.get("bootstrap").and_then(Value::as_str) == Some(rec.signers[0].as_str())
+                && body.get("claimedBy").and_then(Value::as_str) == Some(rec.signers[1].as_str())
+        }
+        "provenance.r5e.io/v2/RootsChanged" => {
+            body.get("signer").and_then(Value::as_str) == Some(rec.signers[0].as_str())
+                && key_obj_derives_id(body, "signerKey", &rec.signers[0], suite)
+        }
+        "provenance.r5e.io/v2/RootChangeApproval" => {
+            rec.signers.len() >= 2
+                && body.get("root").and_then(Value::as_str) == Some(rec.signers[0].as_str())
+                && body.get("custodianKey").and_then(Value::as_str) == Some(rec.signers[1].as_str())
+                && key_obj_derives_id(body, "custodianPublicKey", &rec.signers[1], suite)
+        }
+        "provenance.r5e.io/v2/Succession" => {
+            rec.signers.len() >= 2
+                && body.get("predecessor").and_then(Value::as_str) == Some(rec.signers[0].as_str())
+                && body.get("successor").and_then(Value::as_str) == Some(rec.signers[1].as_str())
+                && key_obj_derives_id(body, "successorKey", &rec.signers[1], suite)
+        }
+        "provenance.r5e.io/v2/Badge" => {
+            rec.signers.len() >= 2
+                && body.get("subject").and_then(Value::as_str) == Some(rec.signers[1].as_str())
+                && key_obj_derives_id(body, "subjectKey", &rec.signers[1], suite)
+        }
+        _ => true,
+    }
+}
+
 fn check_record_body(
     rec: &OpenedRecord,
     base_defs: &BaseDefinitions,
@@ -1857,8 +2394,6 @@ fn check_record_body(
     valid_blobs: &BTreeMap<String, Vec<u8>>,
     suite: Suite,
 ) -> Finding {
-    let hash_alg = suite.hash_alg();
-
     // 1. Validate against `schemas/evidence-envelope.schema.json` (suite hash enforced).
     if !validate_wire_schema_for_suite(WireSchemaKind::EvidenceEnvelope, &rec.payload, Some(suite))
     {
@@ -1913,13 +2448,44 @@ fn check_record_body(
     }
 
     // 3. Body against its definition (§6.2).
-    let schema_ref = rec.payload["schemaRef"]
-        .as_str()
-        .expect("evidence-envelope schema");
-    let kind_path = rec.kind_path().expect("evidence-envelope schema");
+    let Some(schema_ref) = rec.payload.get("schemaRef").and_then(Value::as_str) else {
+        return Finding::new(
+            2,
+            &rec.rec_ref,
+            "body",
+            "failed",
+            "envelope_does_not_match_schema",
+            None,
+        );
+    };
+    let Some(kind_path) = rec.kind_path() else {
+        return Finding::new(
+            2,
+            &rec.rec_ref,
+            "body",
+            "failed",
+            "envelope_does_not_match_schema",
+            None,
+        );
+    };
+
+    // Core (`core.r5e.io/*`) and Provenance (`provenance.r5e.io/*`) definitions are frozen and
+    // pinned per suite; no bundle blob, installed file, or trusted publisher may redefine them.
+    if is_reserved_base_namespace(&kind_path)
+        && base_ref_for_kind(&kind_path, suite) != Some(schema_ref)
+    {
+        return Finding::new(
+            2,
+            &rec.rec_ref,
+            "body",
+            "failed",
+            "core_definition_mismatch",
+            Some(schema_ref.to_string()),
+        );
+    }
 
     let Some(def_bytes) =
-        obtain_definition_bytes(schema_ref, base_defs, opts, valid_blobs, hash_alg)
+        obtain_definition_bytes(&kind_path, schema_ref, base_defs, opts, valid_blobs, suite)
     else {
         return Finding::new(
             2,
@@ -1953,9 +2519,7 @@ fn check_record_body(
         );
     }
 
-    // §6.2 step 4 / A12 §4.2: under `cnsa2-v1`, parentless `Endorsement` (`L0`) and `Revocation`
-    // admit `1..=16` signatures (enforced by R1 quorum in Layer 2 `authority`); delegated
-    // `Endorsement` and all other kinds require exact `parsed_def.signatures`.
+    // §6.2 step 4 / A12 §4.2 + Core 11 code-level signature count enforcement.
     let allows_quorum_multi_sig = suite.is_cnsa2_v1()
         && ((kind_path == "provenance.r5e.io/v2/Endorsement"
             && rec
@@ -1969,7 +2533,7 @@ fn check_record_body(
     } else {
         rec.signers.len() == parsed_def.signatures
     };
-    if !sig_count_ok {
+    if !sig_count_ok || !core_sig_count_ok(rec, &kind_path, suite) {
         return Finding::new(
             2,
             &rec.rec_ref,
@@ -1980,7 +2544,9 @@ fn check_record_body(
         );
     }
 
-    if !parsed_def.validate_body_for_suite(&rec.payload["body"], &rec.signers, suite) {
+    if !parsed_def.validate_body_for_suite(&rec.payload["body"], &rec.signers, suite)
+        || !core_signer_bindings_hold(rec, &kind_path, suite)
+    {
         return Finding::new(
             2,
             &rec.rec_ref,
@@ -2031,23 +2597,25 @@ fn check_record_publication(
     rec: &OpenedRecord,
     published_statements: &[PublishedStatement],
     publisher_trust: &PublisherTrust,
+    r5e_endorsers: &BTreeSet<String>,
 ) -> Finding {
     let kind_path = rec.kind_path().unwrap_or_default();
     if kind_path == "provenance.r5e.io/v2/DefinitionPublished" {
         let issuer = &rec.signers[0];
-        let believed_for_all_listed = publisher_trust.contains_publisher(issuer)
-            && rec
-                .payload
-                .get("body")
-                .and_then(|b| b.get("definitions"))
-                .and_then(Value::as_array)
-                .is_none_or(|defs| {
-                    defs.iter().all(|item| {
-                        item.get("kind")
-                            .and_then(Value::as_str)
-                            .is_none_or(|k| publisher_trust.believes(issuer, k))
-                    })
-                });
+        let believed_for_all_listed = r5e_endorsers.contains(issuer)
+            || (publisher_trust.contains_publisher(issuer)
+                && rec
+                    .payload
+                    .get("body")
+                    .and_then(|b| b.get("definitions"))
+                    .and_then(Value::as_array)
+                    .is_none_or(|defs| {
+                        defs.iter().all(|item| {
+                            item.get("kind")
+                                .and_then(Value::as_str)
+                                .is_none_or(|k| publisher_trust.believes(issuer, k))
+                        })
+                    }));
         if !believed_for_all_listed {
             return Finding::new(
                 2,
@@ -2123,11 +2691,14 @@ fn check_record_publication(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_record_profile(
     rec: &OpenedRecord,
     valid_blobs: &BTreeMap<String, Vec<u8>>,
     trusted_profiles: &BTreeSet<String>,
     emit_profile_authority: bool,
+    body_ok: bool,
+    def_auth: DefAuthStatus,
     suite: Suite,
     findings: &mut Vec<Finding>,
 ) -> (bool, bool) {
@@ -2225,7 +2796,30 @@ fn check_record_profile(
 
     let mut prof_auth_ok = false;
     if emit_profile_authority {
-        if trusted_profiles.contains(&pref_str) {
+        if def_auth == DefAuthStatus::CoreMismatch {
+            findings.push(Finding::new(
+                2,
+                &rec.rec_ref,
+                "authority",
+                "failed",
+                "core_definition_mismatch",
+                schema_ref.map(str::to_string),
+            ));
+        } else if body_ok && rec.all_sigs_ok && def_auth != DefAuthStatus::Authenticated {
+            let res = if def_auth == DefAuthStatus::Failed {
+                "failed"
+            } else {
+                "incomplete"
+            };
+            findings.push(Finding::new(
+                2,
+                &rec.rec_ref,
+                "authority",
+                res,
+                "unauthenticated_definition",
+                schema_ref.map(str::to_string),
+            ));
+        } else if trusted_profiles.contains(&pref_str) {
             prof_auth_ok = true;
             findings.push(Finding::new(
                 2,

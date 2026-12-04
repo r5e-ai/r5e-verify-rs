@@ -2,7 +2,7 @@
 
 Clean-room offline Rust and zero-import WebAssembly verifier for Provenance v2 export bundles (`r5e.provenance-export/v2`) implementing ratified **Amendment A12 (`r5e.suite/cnsa2-v1`)**:
 
-- **Default cryptographic suite (`r5e.suite/cnsa2-v1`)**: FIPS 204 **ML-DSA-87** (pure Rust, `no_std`, `unsafe_code = "forbid"`), **SHA-384** content references / key IDs / RFC 9162 Merkle trees, and **ES384** strictly scoped as a root-only hardware-token stopgap under PQ-dominant thresholds (`1 <= threshold <= 16`, `count(es384 roots) < threshold`).
+- **Default cryptographic suite (`r5e.suite/cnsa2-v1`)**: FIPS 204 **ML-DSA-87** (pure Rust, `no_std`, `unsafe_code = "forbid"` via RustCrypto `ml-dsa 0.1.2`), **SHA-384** content references / key IDs / RFC 9162 Merkle trees, and **ES384** strictly scoped as a root-only hardware-token stopgap under PQ-dominant thresholds (`1 <= threshold <= 16`, `count(es384 roots) < threshold`). Note: upstream `ml-dsa 0.1.2` has not yet undergone an independent third-party security audit; its verification behavior in `r5e-verify-rs` is cross-verified against the independent pure-Python FIPS 204 engine in `r5e-verify-py`, Erlang/OTP 29 (`OpenSSL`), 30 verbatim upstream NIST ACVP `ML-DSA-87` `sigVer` vectors (`tgId=5` external pure and `tgId=11` internal `externalMu`), and 42 verbatim upstream C2SP Wycheproof `ML-DSA-87` `verify` vectors.
 - **Fail-closed suite binding**: `ChainStarted.body.suite` is required (`"r5e.suite/cnsa2-v1"`); absent or unknown suite revisions fail closed with zero silent fallback to legacy suites.
 - **R1 uniform quorum & authenticated root-set revisions**: parentless `Endorsement`, direct root-signed `Revocation`, and quorum `RootsChanged` require `>= threshold` distinct roots of an authenticated revision over the same DSSEv1 PAE with zero stray co-signers.
 - **Cross-suite citations**: `Checkpoint.body.crossSuiteCitations` are surfaced explicitly as `incomplete` (`cross_suite_membership_unchecked`) when verified without the foreign suite's tree.
@@ -16,18 +16,18 @@ recurse_verify [provenance] PATH_TO_BUNDLE.json \
   [--suite-profile cnsa2-v1 | legacy-v2-sha256] \
   [--profile r5e-api] \
   [--trusted-profile 'bytes:sha384:...'] \
-  [--trusted-root 'key:ml-dsa-87:sha384:...' | --root 'key:ml-dsa-87:sha384:...'] \
   [--trusted-chain 'evidence:sha384:...' | --chain 'evidence:sha384:...'] \
+  [--trusted-root 'key:ml-dsa-87:sha384:...' | --root 'key:ml-dsa-87:sha384:...'] \
   [--min-start-seq N] \
-  [--establish-authority] \
   [--trusted-publisher 'key:...[=domain,...]' | --publisher 'key:...[=domain,...]'] \
+  [--r5e-endorser 'key:...'] \
   [--definitions-dir DIR] \
   [--installed-definition FILE.json] \
   [--report FILE] \
   [--allow-incomplete]
 ```
 
-Default suite profile is `cnsa2-v1` (`r5e.suite/cnsa2-v1`) and default trust is empty: no root, chain, capture profile, or definition publisher is trusted unless explicitly supplied by the reader. Historical pre-A12 SHA-256/Ed25519/ES256 bundles require explicit opt-in via `--suite-profile legacy-v2-sha256` or `--profile r5e-api`. Passing `--profile r5e-api` opts in to `legacy-v2-sha256` plus the founding `r5e-api` Block 0 chain (`--chain evidence:sha256:7c45caf3de9a3014b662d67c44705b6fdb180c06492abbb9e4a216828ef686c5`, unless `--root` is explicitly passed) and publisher pin (`--publisher key:es256:sha256:2685eeac8d06dd75811f6b14fb45bde55c657957e3adface2ff8b0379c31cc33=r5e.io`).
+Default suite profile is `cnsa2-v1` (`r5e.suite/cnsa2-v1`) and default trust is empty: no root, chain, capture profile, definition publisher, or R5E endorser is trusted unless explicitly supplied by the reader. Under `cnsa2-v1`, `--trusted-root` / `--root` requires `--trusted-chain` / `--chain` (narrowing the authenticated chain's active root set without weakening its quorum); standalone `--trusted-root` or `--establish-authority` without `--trusted-chain` is rejected with exit code `2`. All 28 `core.r5e.io/*` and `provenance.r5e.io/*` definitions are frozen and pinned per suite (no bundle blob, installed definition, or `--trusted-publisher` may redefine them), with code-level signer bindings enforced as defense-in-depth. Non-base extension kinds require either a reader-installed definition pin (`--definitions-dir` / `--installed-definition`) or a verified `DefinitionPublished` from a `--trusted-publisher` scoped to that namespace; unauthenticated extension definitions still have their signatures verified while authority fails/reports `unauthenticated_definition`. When non-base extension records are present, the report includes a deterministic top-level `definitions` array listing each `(kind, schemaRef)` revision and whether R5E endorsed it (`r5eEndorsed` / `r5eEndorsementRef`, backed strictly by verified `--r5e-endorser` evidence separately from customer `--trusted-publisher` trust). Historical pre-A12 SHA-256/Ed25519/ES256 bundles require explicit opt-in via `--suite-profile legacy-v2-sha256` or `--profile r5e-api`. Passing `--profile r5e-api` opts in to `legacy-v2-sha256` plus the founding `r5e-api` Block 0 chain (`--chain evidence:sha256:7c45caf3de9a3014b662d67c44705b6fdb180c06492abbb9e4a216828ef686c5`, unless `--root` is explicitly passed) and publisher pin (`--publisher key:es256:sha256:2685eeac8d06dd75811f6b14fb45bde55c657957e3adface2ff8b0379c31cc33=r5e.io`).
 
 The verifier prints the `r5e.provenance-verify-report/v2` report as canonical JSON and exits:
 - `0` when established (`failed == 0 && incomplete == 0`, or `failed == 0` with `--allow-incomplete`),

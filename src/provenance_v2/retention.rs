@@ -465,8 +465,7 @@ pub(crate) fn evaluate_content_findings(
                 _ => None,
             };
 
-            if let Some(d) = selected_disposal {
-                let rc_ns = r_cap_ns.expect("disposal selection requires valid R.capturedAt");
+            if let (Some(d), Some(rc_ns)) = (selected_disposal, r_cap_ns) {
                 let empty_holds = Vec::new();
                 let empty_rels = Vec::new();
                 let holds_on_st = holds_by_stream.get(&d.stream).unwrap_or(&empty_holds);
@@ -636,11 +635,7 @@ pub(crate) fn evaluate_content_findings(
                     }
                     match h.until_ns {
                         None => true,
-                        Some(u_ns) => {
-                            let t_end =
-                                t_end_opt.expect("counting hold implies T_end exists on stream");
-                            t_end < u_ns
-                        }
+                        Some(u_ns) => t_end_opt.is_some_and(|t_end| t_end < u_ns),
                     }
                 }) {
                     findings.push(Finding::new(

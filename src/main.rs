@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const USAGE: &str = "usage: recurse_verify [provenance] PATH_TO_BUNDLE.json\n                                     [--profile r5e-api]\n                                     [--suite-profile cnsa2-v1|legacy-v2-sha256]\n                                     [--trusted-profile REF]...\n                                     [--trusted-publisher KEYID[=DOMAINS] | --publisher KEYID[=DOMAINS]]...\n                                     [--trusted-root KEYID | --root KEYID]...\n                                     [--trusted-chain REF | --chain REF]\n                                     [--min-start-seq N]\n                                     [--establish-authority]\n                                     [--definitions-dir DIR]...\n                                     [--installed-definition PATH]...\n                                     [--report FILE]\n                                     [--allow-incomplete]";
+const USAGE: &str = "usage: recurse_verify [provenance] PATH_TO_BUNDLE.json\n                                     [--profile r5e-api]\n                                     [--suite-profile cnsa2-v1|legacy-v2-sha256]\n                                     [--trusted-profile REF]...\n                                     [--trusted-publisher KEYID[=DOMAINS] | --publisher KEYID[=DOMAINS]]...\n                                     [--r5e-endorser KEYID]...\n                                     [--trusted-chain REF | --chain REF]\n                                     [--trusted-root KEYID | --root KEYID]... (requires --trusted-chain under cnsa2-v1)\n                                     [--min-start-seq N]\n                                     [--establish-authority] (legacy-v2-sha256 only)\n                                     [--definitions-dir DIR]...\n                                     [--installed-definition PATH]...\n                                     [--report FILE]\n                                     [--allow-incomplete]";
 
 #[derive(Debug, PartialEq, Eq)]
 struct ParsedCliArgs {
@@ -14,6 +14,7 @@ struct ParsedCliArgs {
     suite_profiles: Vec<String>,
     trusted_profiles: Vec<String>,
     trusted_publishers: Vec<String>,
+    r5e_endorsers: Vec<String>,
     trusted_roots: Vec<String>,
     trusted_chains: Vec<String>,
     min_start_seqs: Vec<String>,
@@ -29,6 +30,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
     let mut suite_profiles = vec![];
     let mut trusted_profiles = vec![];
     let mut trusted_publishers = vec![];
+    let mut r5e_endorsers = vec![];
     let mut trusted_roots = vec![];
     let mut trusted_chains = vec![];
     let mut min_start_seqs = vec![];
@@ -45,6 +47,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
         "--trusted-profile",
         "--trusted-publisher",
         "--publisher",
+        "--r5e-endorser",
         "--trusted-root",
         "--root",
         "--trusted-chain",
@@ -81,6 +84,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
                     "--suite-profile" => suite_profiles.push(val),
                     "--trusted-profile" => trusted_profiles.push(val),
                     "--trusted-publisher" | "--publisher" => trusted_publishers.push(val),
+                    "--r5e-endorser" => r5e_endorsers.push(val),
                     "--trusted-root" | "--root" => trusted_roots.push(val),
                     "--trusted-chain" | "--chain" => trusted_chains.push(val),
                     "--min-start-seq" => min_start_seqs.push(val),
@@ -105,6 +109,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
                 "--suite-profile" => suite_profiles.push(val),
                 "--trusted-profile" => trusted_profiles.push(val),
                 "--trusted-publisher" | "--publisher" => trusted_publishers.push(val),
+                "--r5e-endorser" => r5e_endorsers.push(val),
                 "--trusted-root" | "--root" => trusted_roots.push(val),
                 "--trusted-chain" | "--chain" => trusted_chains.push(val),
                 "--min-start-seq" => min_start_seqs.push(val),
@@ -132,6 +137,7 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
         suite_profiles,
         trusted_profiles,
         trusted_publishers,
+        r5e_endorsers,
         trusted_roots,
         trusted_chains,
         min_start_seqs,
@@ -218,6 +224,7 @@ fn run_provenance_v2(parsed: ParsedCliArgs) -> Result<i32, String> {
         suite_profiles,
         trusted_profiles,
         mut trusted_publishers,
+        r5e_endorsers,
         trusted_roots,
         mut trusted_chains,
         min_start_seqs,
@@ -277,6 +284,14 @@ fn run_provenance_v2(parsed: ParsedCliArgs) -> Result<i32, String> {
         }
         v2_opts
             .add_trusted_publisher(pub_spec)
+            .map_err(|e| e.to_string())?;
+    }
+    for endorser_kid in r5e_endorsers {
+        if endorser_kid.is_empty() {
+            return Err("--r5e-endorser needs a key id".into());
+        }
+        v2_opts
+            .add_r5e_endorser(endorser_kid)
             .map_err(|e| e.to_string())?;
     }
     if establish_authority || !trusted_roots.is_empty() {

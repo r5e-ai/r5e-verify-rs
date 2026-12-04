@@ -1,7 +1,7 @@
 use super::authority::{self, RootAuthority, RootRevision, RootTenure};
 use super::canonical::{UtcInstant, parse_keyid, parse_rfc3339_instant, parse_v2_integer};
 use super::suite::Suite;
-use super::{Finding, OpenedRecord, PublisherTrust, VerifyOptions};
+use super::{DefAuthStatus, Finding, OpenedRecord, PublisherTrust, VerifyOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -345,7 +345,9 @@ fn count_veto_free_quorum(ok_approvals: &[OkApprovalInfo]) -> usize {
         if pairs.len() != 1 {
             continue;
         }
-        let &(c, k) = pairs.iter().next().unwrap();
+        let Some(&(c, k)) = pairs.iter().next() else {
+            continue;
+        };
         let cust_unique = roots_by_custodian
             .get(c)
             .is_some_and(|rs| rs.len() == 1 && rs.contains(r));
@@ -359,6 +361,96 @@ fn count_veto_free_quorum(ok_approvals: &[OkApprovalInfo]) -> usize {
     count
 }
 
+/// Ensures opened `ChainStarted` / `Deployment` / `RootsChanged` records carry readable
+/// A6 body fields even when a bundle supplies a weakened custom kind definition.
+fn has_expected_start_record_shape(rec: &OpenedRecord) -> bool {
+    if rec
+        .payload
+        .get("capturedAt")
+        .and_then(Value::as_str)
+        .and_then(|s| parse_rfc3339_instant(s, None, false))
+        .is_none()
+    {
+        return false;
+    }
+    let Some(body) = rec.payload.get("body").and_then(Value::as_object) else {
+        return false;
+    };
+    match rec.kind_path().as_deref() {
+        Some(KIND_CHAIN_STARTED) => {
+            body.get("deployment").and_then(Value::as_str).is_some()
+                && body.get("bootstrap").and_then(Value::as_str).is_some()
+                && body
+                    .get("definitions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|defs| {
+                        defs.iter().all(|d| {
+                            d.as_object()
+                                .and_then(|o| o.get("kind"))
+                                .and_then(Value::as_str)
+                                .is_some()
+                        })
+                    })
+        }
+        Some(kp @ (KIND_DEPLOYMENT | KIND_ROOTS_CHANGED)) => {
+            let roots_ok = body.get("threshold").and_then(parse_v2_integer).is_some()
+                && body
+                    .get("roots")
+                    .and_then(Value::as_array)
+                    .is_some_and(|roots| {
+                        !roots.is_empty()
+                            && roots.iter().all(|r| {
+                                r.as_object().is_some_and(|o| {
+                                    o.get("key").and_then(Value::as_str).is_some()
+                                        && o.get("holder").is_none_or(Value::is_string)
+                                })
+                            })
+                    });
+            if !roots_ok {
+                return false;
+            }
+            if kp == KIND_DEPLOYMENT {
+                if body.get("accepts").and_then(Value::as_str).is_none()
+                    || body.get("bootstrap").and_then(Value::as_str).is_none()
+                    || body.get("claimedBy").and_then(Value::as_str).is_none()
+                {
+                    return false;
+                }
+            } else if body.get("chain").and_then(Value::as_str).is_none()
+                || body.get("replaces").and_then(Value::as_str).is_none()
+                || !matches!(
+                    body.get("authorization").and_then(Value::as_str),
+                    Some("quorum" | "recovery")
+                )
+                || body.get("signer").and_then(Value::as_str).is_none()
+            {
+                return false;
+            }
+            if let Some(rk) = body.get("recoveryKeys")
+                && !rk
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().all(Value::is_string))
+            {
+                return false;
+            }
+            if let Some(cust) = body.get("custodians")
+                && !cust.as_array().is_some_and(|arr| {
+                    arr.iter().all(|c| {
+                        c.as_object().is_some_and(|o| {
+                            o.get("identity").and_then(Value::as_str).is_some()
+                                && o.get("key").is_none_or(Value::is_string)
+                        })
+                    })
+                })
+            {
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Evaluates an off-start-stream `RootChangeApproval` record (`A6` Slice 2 §3.3 Rows A1–A15 & §3.5).
 #[allow(clippy::too_many_arguments)]
 fn evaluate_off_stream_approval(
@@ -370,6 +462,7 @@ fn evaluate_off_stream_approval(
     opened_by_ref: &BTreeMap<String, usize>,
     any_sig_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
+    def_auth_by_idx: &[DefAuthStatus],
     seal_covered_records: &BTreeMap<String, BTreeSet<String>>,
     agent_principal_keys: &BTreeSet<&str>,
     start_finding_by_idx: &BTreeMap<usize, Finding>,
@@ -378,7 +471,13 @@ fn evaluate_off_stream_approval(
     let a_rec = &opened_records[a_idx];
 
     // Row A1: `A`'s `body` finding is `failed` or any `signature` finding of `A` is `failed`.
-    if body_result_by_idx[a_idx] == "failed" || any_sig_failed_by_idx[a_idx] {
+    if body_result_by_idx[a_idx] == "failed"
+        || any_sig_failed_by_idx[a_idx]
+        || matches!(
+            def_auth_by_idx[a_idx],
+            DefAuthStatus::Failed | DefAuthStatus::CoreMismatch
+        )
+    {
         return (
             Finding::new(
                 2,
@@ -393,7 +492,10 @@ fn evaluate_off_stream_approval(
     }
 
     // Row A2: `A`'s `body` finding is `incomplete` or any `signature` finding of `A` is `incomplete`.
-    if body_result_by_idx[a_idx] != "ok" || !a_rec.all_sigs_ok {
+    if body_result_by_idx[a_idx] != "ok"
+        || !a_rec.all_sigs_ok
+        || def_auth_by_idx[a_idx] != DefAuthStatus::Authenticated
+    {
         return (
             Finding::new(
                 2,
@@ -501,18 +603,23 @@ fn evaluate_off_stream_approval(
         _ => false,
     };
     let r_body_status = body_result_by_idx[r_idx].as_str();
-    let r_auth_not_quorum = r_body_status == "ok"
-        && r_rec
-            .payload
-            .get("body")
-            .and_then(|b| b.get("authorization"))
-            .and_then(Value::as_str)
-            != Some("quorum");
+    let r_auth_or_shape_invalid = r_body_status == "ok"
+        && (!has_expected_start_record_shape(r_rec)
+            || r_rec
+                .payload
+                .get("body")
+                .and_then(|b| b.get("authorization"))
+                .and_then(Value::as_str)
+                != Some("quorum"));
 
     if r_rec.kind_path().as_deref() != Some(KIND_ROOTS_CHANGED)
         || !r_on_valid_nonforked_start
         || r_body_status == "failed"
-        || r_auth_not_quorum
+        || matches!(
+            def_auth_by_idx[r_idx],
+            DefAuthStatus::Failed | DefAuthStatus::CoreMismatch
+        )
+        || r_auth_or_shape_invalid
     {
         return (
             Finding::new(
@@ -521,6 +628,20 @@ fn evaluate_off_stream_approval(
                 "start",
                 "failed",
                 "approval_not_for_quorum_change",
+                Some(change_ref.to_string()),
+            ),
+            None,
+        );
+    }
+
+    if def_auth_by_idx[r_idx] != DefAuthStatus::Authenticated {
+        return (
+            Finding::new(
+                2,
+                &a_rec.rec_ref,
+                "start",
+                "incomplete",
+                "unverified_start_record",
                 Some(change_ref.to_string()),
             ),
             None,
@@ -542,23 +663,47 @@ fn evaluate_off_stream_approval(
         );
     }
 
-    let r_stream_str = r_stream.expect("validated above");
-    let r_seq = r_seq_opt.expect("validated above");
-    let r_replaces = r_rec
-        .payload
-        .get("body")
-        .and_then(|b| b.get("replaces"))
-        .and_then(Value::as_str)
-        .expect("R.body is ok");
-    let r_captured_at = r_rec
-        .payload
-        .get("capturedAt")
-        .and_then(Value::as_str)
-        .and_then(|s| parse_rfc3339_instant(s, None, false))
-        .expect("R.body is ok");
+    let (Some(r_stream_str), Some(r_seq), Some(r_replaces), Some(r_captured_at)) = (
+        r_stream,
+        r_seq_opt,
+        r_rec
+            .payload
+            .get("body")
+            .and_then(|b| b.get("replaces"))
+            .and_then(Value::as_str),
+        r_rec
+            .payload
+            .get("capturedAt")
+            .and_then(Value::as_str)
+            .and_then(|s| parse_rfc3339_instant(s, None, false)),
+    ) else {
+        return (
+            Finding::new(
+                2,
+                &a_rec.rec_ref,
+                "start",
+                "failed",
+                "approval_not_for_quorum_change",
+                Some(change_ref.to_string()),
+            ),
+            None,
+        );
+    };
 
     // Row A7: At `(R.stream, R.seq - 1)`, no opened record `P` exists.
-    let by_seq = by_stream_seq.get(r_stream_str).expect("validated above");
+    let Some(by_seq) = by_stream_seq.get(r_stream_str) else {
+        return (
+            Finding::new(
+                2,
+                &a_rec.rec_ref,
+                "start",
+                "incomplete",
+                "prior_start_not_carried",
+                Some(r_replaces.to_string()),
+            ),
+            None,
+        );
+    };
     let Some(prev_indices) = by_seq.get(&(r_seq - 1)).filter(|v| !v.is_empty()) else {
         return (
             Finding::new(
@@ -579,9 +724,19 @@ fn evaluate_off_stream_approval(
         .find(|&idx| opened_records[idx].rec_ref == r_replaces)
         .unwrap_or(prev_indices[0]);
     let p_rec = &opened_records[p_idx];
-    let p_start = start_finding_by_idx
-        .get(&p_idx)
-        .expect("prior start seq evaluated before approvals at r_seq");
+    let Some(p_start) = start_finding_by_idx.get(&p_idx) else {
+        return (
+            Finding::new(
+                2,
+                &a_rec.rec_ref,
+                "start",
+                "incomplete",
+                "unverified_start_record",
+                Some(p_rec.rec_ref.clone()),
+            ),
+            None,
+        );
+    };
 
     // Row A8: `P.ref != R.body.replaces` or `P`'s `start` finding is `failed`.
     if p_rec.rec_ref != r_replaces || p_start.result == "failed" {
@@ -620,7 +775,19 @@ fn evaluate_off_stream_approval(
     }
 
     // Prior terms `T = P.body` (`P`'s `body` is guaranteed `"ok"` after Rows A8 & A9).
-    let t_body = p_rec.payload.get("body").expect("P.body is ok");
+    let Some(t_body) = p_rec.payload.get("body") else {
+        return (
+            Finding::new(
+                2,
+                &a_rec.rec_ref,
+                "start",
+                "failed",
+                "approval_not_for_quorum_change",
+                Some(p_rec.rec_ref.clone()),
+            ),
+            None,
+        );
+    };
     let t_threshold = t_body
         .get("threshold")
         .and_then(parse_v2_integer)
@@ -718,6 +885,7 @@ fn evaluate_off_stream_approval(
             opened_by_ref,
             any_sig_failed_by_idx,
             body_result_by_idx,
+            def_auth_by_idx,
             seal_covered_records,
             &prior_roots_owned,
             t_threshold,
@@ -730,6 +898,7 @@ fn evaluate_off_stream_approval(
         for (v_idx, v_rec) in opened_records.iter().enumerate() {
             if v_rec.kind_path().as_deref() != Some(KIND_REVOCATION)
                 || body_result_by_idx[v_idx] != "ok"
+                || def_auth_by_idx[v_idx] != DefAuthStatus::Authenticated
                 || !v_rec.all_sigs_ok
             {
                 continue;
@@ -762,6 +931,7 @@ fn evaluate_off_stream_approval(
         for (e_idx, e_rec) in opened_records.iter().enumerate() {
             if e_rec.kind_path().as_deref() != Some(KIND_ENDORSEMENT)
                 || body_result_by_idx[e_idx] != "ok"
+                || def_auth_by_idx[e_idx] != DefAuthStatus::Authenticated
                 || !e_rec.all_sigs_ok
             {
                 continue;
@@ -897,6 +1067,7 @@ fn evaluate_record_on_start_stream(
     any_sig_failed_by_idx: &[bool],
     suite_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
+    def_auth_by_idx: &[DefAuthStatus],
     start_finding_by_idx: &BTreeMap<usize, Finding>,
     spent_recovery_keys: &mut BTreeSet<String>,
     ok_approvals_for_rec: &[OkApprovalInfo],
@@ -910,24 +1081,23 @@ fn evaluate_record_on_start_stream(
         let other = candidate_streams
             .iter()
             .find(|s| s.as_str() != stream)
-            .expect("at least two distinct candidate start streams")
-            .clone();
+            .cloned();
         return Finding::new(
             2,
             &rec.rec_ref,
             "start",
             "failed",
             "multiple_start_streams",
-            Some(other),
+            other,
         );
     }
 
     // Row 2: `R`'s kind path is not in `START_STREAM_KINDS`.
     let kind_path = rec.kind_path();
-    if !kind_path
+    let Some(kp) = kind_path
         .as_deref()
-        .is_some_and(|kp| START_STREAM_KINDS.contains(&kp))
-    {
+        .filter(|kp| START_STREAM_KINDS.contains(kp))
+    else {
         return Finding::new(
             2,
             &rec.rec_ref,
@@ -936,8 +1106,7 @@ fn evaluate_record_on_start_stream(
             "not_a_start_record",
             kind_path,
         );
-    }
-    let kp = kind_path.as_deref().unwrap();
+    };
 
     // Row 3: `R.stream` does not match `^urn:r5e:stream:[a-z0-9][a-z0-9-]*:start$`,
     // or (`R` is `ChainStarted` and `R.seq != 1`),
@@ -977,6 +1146,10 @@ fn evaluate_record_on_start_stream(
     if body_result_by_idx[rec_idx] == "failed"
         || any_sig_failed_by_idx[rec_idx]
         || suite_failed_by_idx[rec_idx]
+        || matches!(
+            def_auth_by_idx[rec_idx],
+            DefAuthStatus::Failed | DefAuthStatus::CoreMismatch
+        )
     {
         return Finding::new(
             2,
@@ -989,13 +1162,27 @@ fn evaluate_record_on_start_stream(
     }
 
     // Row 6: `R`'s `body` finding is `incomplete` or any `signature` finding of `R` is `incomplete`.
-    if body_result_by_idx[rec_idx] != "ok" || !rec.all_sigs_ok {
+    if body_result_by_idx[rec_idx] != "ok"
+        || !rec.all_sigs_ok
+        || def_auth_by_idx[rec_idx] != DefAuthStatus::Authenticated
+    {
         return Finding::new(
             2,
             &rec.rec_ref,
             "start",
             "incomplete",
             "unverified_start_record",
+            None,
+        );
+    }
+
+    if !has_expected_start_record_shape(rec) {
+        return Finding::new(
+            2,
+            &rec.rec_ref,
+            "start",
+            "failed",
+            "invalid_start_record",
             None,
         );
     }
@@ -1175,9 +1362,16 @@ fn evaluate_record_on_start_stream(
             .find(|&idx| opened_records[idx].rec_ref == accepts)
             .unwrap_or(seq1_indices[0]);
         let c_rec = &opened_records[c_idx];
-        let c_start = start_finding_by_idx
-            .get(&c_idx)
-            .expect("seq = 1 evaluated before seq = 2");
+        let Some(c_start) = start_finding_by_idx.get(&c_idx) else {
+            return Finding::new(
+                2,
+                &rec.rec_ref,
+                "start",
+                "incomplete",
+                "unverified_start_record",
+                Some(c_rec.rec_ref.clone()),
+            );
+        };
 
         // Row 14 (`Deployment`): `C.ref != R.body.accepts` or `C`'s `start` finding is `failed`.
         if c_rec.rec_ref != accepts || c_start.result == "failed" {
@@ -1357,9 +1551,16 @@ fn evaluate_record_on_start_stream(
         .find(|&idx| opened_records[idx].rec_ref == replaces)
         .unwrap_or(prev_indices[0]);
     let p_rec = &opened_records[p_idx];
-    let p_start = start_finding_by_idx
-        .get(&p_idx)
-        .expect("prior start seq evaluated before seq");
+    let Some(p_start) = start_finding_by_idx.get(&p_idx) else {
+        return Finding::new(
+            2,
+            &rec.rec_ref,
+            "start",
+            "incomplete",
+            "unverified_start_record",
+            Some(p_rec.rec_ref.clone()),
+        );
+    };
 
     // Row 23 (`RootsChanged`): `P.ref != R.body.replaces` or `P`'s `start` finding is `failed`.
     if p_rec.rec_ref != replaces || p_start.result == "failed" {
@@ -1432,10 +1633,16 @@ fn evaluate_record_on_start_stream(
         );
     }
 
-    let p_body = p_rec
-        .payload
-        .get("body")
-        .expect("P.body is ok after Rows 23 & 26");
+    let Some(p_body) = p_rec.payload.get("body") else {
+        return Finding::new(
+            2,
+            &rec.rec_ref,
+            "start",
+            "failed",
+            "replaces_is_not_prior_start",
+            Some(p_rec.rec_ref.clone()),
+        );
+    };
     let p_roots: BTreeSet<&str> = p_body
         .get("roots")
         .and_then(Value::as_array)
@@ -1450,13 +1657,22 @@ fn evaluate_record_on_start_stream(
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let p_threshold = p_body
-        .get("threshold")
-        .and_then(parse_v2_integer)
-        .expect("P.body is ok");
+    let Some(p_threshold) = p_body.get("threshold").and_then(parse_v2_integer) else {
+        return Finding::new(
+            2,
+            &rec.rec_ref,
+            "start",
+            "failed",
+            "replaces_is_not_prior_start",
+            Some(p_rec.rec_ref.clone()),
+        );
+    };
 
-    // Row 27 (`recovery`): `R.body.authorization == "recovery"` and `R.body.signer` not in `P.body.recoveryKeys`.
-    if authorization == "recovery" && !p_recovery_keys.contains(signer) {
+    // Row 27 (`recovery`): `R.body.authorization == "recovery"` and either `R.body.signer`
+    // is not in `P.body.recoveryKeys` or `R.signers != [R.body.signer]`.
+    if authorization == "recovery"
+        && (!p_recovery_keys.contains(signer) || rec.signers.len() != 1 || rec.signers[0] != signer)
+    {
         return Finding::new(
             2,
             &rec.rec_ref,
@@ -1801,6 +2017,7 @@ pub(crate) fn evaluate_start(
     any_sig_failed_by_idx: &[bool],
     suite_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
+    def_auth_by_idx: &[DefAuthStatus],
     seal_covered_records: &BTreeMap<String, BTreeSet<String>>,
     opts: &VerifyOptions,
     suite: Suite,
@@ -1818,6 +2035,7 @@ pub(crate) fn evaluate_start(
 
         if kp.as_deref() == Some(KIND_PRINCIPAL)
             && body_result_by_idx[idx] == "ok"
+            && def_auth_by_idx[idx] == DefAuthStatus::Authenticated
             && rec.all_sigs_ok
             && let Some(b) = rec.payload.get("body")
             && b.get("holder").and_then(Value::as_str) == Some("agent")
@@ -1934,6 +2152,7 @@ pub(crate) fn evaluate_start(
                                     opened_by_ref,
                                     any_sig_failed_by_idx,
                                     body_result_by_idx,
+                                    def_auth_by_idx,
                                     seal_covered_records,
                                     &agent_principal_keys,
                                     &start_finding_by_idx,
@@ -1965,6 +2184,7 @@ pub(crate) fn evaluate_start(
                         any_sig_failed_by_idx,
                         suite_failed_by_idx,
                         body_result_by_idx,
+                        def_auth_by_idx,
                         &start_finding_by_idx,
                         &mut spent_recovery_keys,
                         ok_apps,
@@ -1983,15 +2203,14 @@ pub(crate) fn evaluate_start(
                     let other = candidate_streams
                         .iter()
                         .find(|s| s.as_str() != stream.as_str())
-                        .unwrap()
-                        .clone();
+                        .cloned();
                     Finding::new(
                         2,
                         &rec.rec_ref,
                         "start",
                         "failed",
                         "multiple_start_streams",
-                        Some(other),
+                        other,
                     )
                 } else if !rec
                     .kind_path()
@@ -2050,6 +2269,7 @@ pub(crate) fn evaluate_start(
             opened_by_ref,
             any_sig_failed_by_idx,
             body_result_by_idx,
+            def_auth_by_idx,
             seal_covered_records,
             &agent_principal_keys,
             &start_finding_by_idx,
@@ -2075,58 +2295,92 @@ pub(crate) fn evaluate_start(
             .is_some_and(|f| f.result == "ok")
         {
             let c_rec = &opened_records[c_idx];
-            let deployment = c_rec
-                .payload
-                .get("body")
-                .and_then(|b| b.get("deployment"))
-                .and_then(Value::as_str)
-                .expect("ChainStarted with start == ok has deployment")
-                .to_string();
-            let mut head_seq: i64 = 1;
-            let mut head_ref = c_rec.rec_ref.clone();
-            let mut head_captured_at = c_rec
-                .payload
-                .get("capturedAt")
-                .and_then(Value::as_str)
-                .expect("ChainStarted with start == ok has capturedAt")
-                .to_string();
-            let mut chain: Option<String> = None;
+            if let (Some(deployment_str), Some(c_cap_str)) = (
+                c_rec
+                    .payload
+                    .get("body")
+                    .and_then(|b| b.get("deployment"))
+                    .and_then(Value::as_str),
+                c_rec.payload.get("capturedAt").and_then(Value::as_str),
+            ) {
+                let deployment = deployment_str.to_string();
+                let mut head_seq: i64 = 1;
+                let mut head_ref = c_rec.rec_ref.clone();
+                let mut head_captured_at = c_cap_str.to_string();
+                let mut chain: Option<String> = None;
 
-            let mut next_seq: i64 = 2;
-            while let Some(indices) = by_seq.get(&next_seq) {
-                if indices.len() != 1 {
-                    break;
+                let mut next_seq: i64 = 2;
+                while let Some(indices) = by_seq.get(&next_seq) {
+                    if indices.len() != 1 {
+                        break;
+                    }
+                    let r_idx = indices[0];
+                    if start_finding_by_idx
+                        .get(&r_idx)
+                        .is_none_or(|f| f.result != "ok")
+                    {
+                        break;
+                    }
+                    let r_rec = &opened_records[r_idx];
+                    let Some(cap) = r_rec.payload.get("capturedAt").and_then(Value::as_str) else {
+                        break;
+                    };
+                    head_seq = next_seq;
+                    head_ref = r_rec.rec_ref.clone();
+                    head_captured_at = cap.to_string();
+                    if next_seq == 2 {
+                        chain = Some(r_rec.rec_ref.clone());
+                    }
+                    ok_start_seq_indices_from_2.push(r_idx);
+                    next_seq += 1;
                 }
-                let r_idx = indices[0];
-                if start_finding_by_idx
-                    .get(&r_idx)
-                    .is_none_or(|f| f.result != "ok")
-                {
-                    break;
-                }
-                let r_rec = &opened_records[r_idx];
-                let Some(cap) = r_rec.payload.get("capturedAt").and_then(Value::as_str) else {
-                    break;
-                };
-                head_seq = next_seq;
-                head_ref = r_rec.rec_ref.clone();
-                head_captured_at = cap.to_string();
-                if next_seq == 2 {
-                    chain = Some(r_rec.rec_ref.clone());
-                }
-                ok_start_seq_indices_from_2.push(r_idx);
-                next_seq += 1;
+
+                report_start = Some(StartSummary {
+                    chain,
+                    deployment,
+                    head_captured_at,
+                    head_ref,
+                    head_seq,
+                    stream: stream.clone(),
+                });
             }
-
-            report_start = Some(StartSummary {
-                chain,
-                deployment,
-                head_captured_at,
-                head_ref,
-                head_seq,
-                stream: stream.clone(),
-            });
         }
+    }
+
+    // A12 §4.2: When `--trusted-chain` is combined with `--trusted-root` under `cnsa2-v1`,
+    // every pinned root MUST be present in the authenticated start head `S_m`'s root set
+    // (never weakening the chain's authenticated threshold/quorum).
+    if suite.is_cnsa2_v1()
+        && opts.trusted_chain.is_some()
+        && let Some(pinned_roots) = &opts.trusted_roots
+        && !pinned_roots.is_empty()
+        && let Some(&head_idx) = ok_start_seq_indices_from_2.last()
+        && let Some((head_roots, _, _)) =
+            extract_record_roots_threshold_and_time(&opened_records[head_idx])
+        && let Some(missing_root) = pinned_roots
+            .iter()
+            .find(|r| !head_roots.contains(r.as_str()))
+    {
+        let head_ref = opened_records[head_idx].rec_ref.clone();
+        let replacement = Finding::new(
+            2,
+            &head_ref,
+            "start",
+            "failed",
+            "pinned_root_not_in_chain",
+            Some(missing_root.clone()),
+        );
+        start_finding_by_idx.insert(head_idx, replacement.clone());
+        if let Some(existing) = stream_and_pin_findings
+            .iter_mut()
+            .find(|f| f.subject == head_ref && f.check == "start")
+        {
+            *existing = replacement;
+        } else {
+            stream_and_pin_findings.push(replacement);
+        }
+        report_start = None;
+        ok_start_seq_indices_from_2.clear();
     }
 
     // §4.3 Reader-pin completeness findings:

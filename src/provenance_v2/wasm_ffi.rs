@@ -16,6 +16,8 @@ struct WasmOptionsInput {
     #[serde(default)]
     publishers: Vec<String>,
     #[serde(default)]
+    r5e_endorsers: Vec<String>,
+    #[serde(default)]
     trusted_roots: Option<Vec<String>>,
     #[serde(default)]
     trusted_chain: Option<String>,
@@ -35,6 +37,7 @@ pub fn verify_v2_ffi_bytes(bundle_bytes: &[u8], opts_bytes: &[u8]) -> Vec<u8> {
                 opts.trusted_profiles.extend(parsed.trusted_profiles);
                 opts.trusted_publishers.extend(parsed.trusted_publishers);
                 opts.trusted_publishers.extend(parsed.publishers);
+                opts.r5e_endorsers.extend(parsed.r5e_endorsers);
                 opts.trusted_roots = parsed
                     .trusted_roots
                     .map(|roots| roots.into_iter().collect());

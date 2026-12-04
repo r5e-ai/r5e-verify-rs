@@ -205,81 +205,11 @@ fn make_hash_neutral_defs() -> BTreeMap<String, (String, Value)> {
 
     let mut out = BTreeMap::new();
     for (kp, raw) in raw_defs {
-        let patched = raw
-            .replace(
-                "^(evidence|bytes|event):sha256:[0-9a-f]{64}$",
-                "^(evidence|bytes|event):[a-z0-9-]+:[0-9a-f]+$",
-            )
-            .replace(
-                "^evidence:sha256:[0-9a-f]{64}$",
-                "^evidence:[a-z0-9-]+:[0-9a-f]+$",
-            )
-            .replace(
-                "^bytes:sha256:[0-9a-f]{64}$",
-                "^bytes:[a-z0-9-]+:[0-9a-f]+$",
-            )
-            .replace(
-                "^event:sha256:[0-9a-f]{64}$",
-                "^event:[a-z0-9-]+:[0-9a-f]+$",
-            )
-            .replace(
-                "^key:[a-z0-9-]+:sha256:[0-9a-f]{64}$",
-                "^key:[a-z0-9-]+:[a-z0-9-]+:[0-9a-f]+$",
-            )
-            .replace("^sha256:[0-9a-f]{64}$", "^[a-z0-9-]+:[0-9a-f]+$");
-        let mut doc: Value = serde_json::from_str(&patched).unwrap();
-        if kp == "provenance.r5e.io/v2/ChainStarted" {
-            let schema = doc["schema"].as_object_mut().unwrap();
-            schema["properties"].as_object_mut().unwrap().insert(
-                "suite".to_string(),
-                json!({
-                    "pattern": "^[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9-]*$",
-                    "type": "string"
-                }),
-            );
-            let req = schema["required"].as_array_mut().unwrap();
-            if !req.iter().any(|v| v == "suite") {
-                req.push(json!("suite"));
-            }
-        }
-        if kp == "provenance.r5e.io/v2/Deployment" || kp == "provenance.r5e.io/v2/RootsChanged" {
-            doc["schema"]["properties"]["threshold"]
-                .as_object_mut()
-                .unwrap()
-                .insert("maximum".to_string(), json!(16));
-        }
-        if kp == "provenance.r5e.io/v2/Checkpoint" {
-            let schema = doc["schema"].as_object_mut().unwrap();
-            schema["properties"].as_object_mut().unwrap().insert(
-                "crossSuiteCitations".to_string(),
-                json!({
-                    "type": "array",
-                    "unique": true,
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["suite", "chain", "stream", "treeSize", "root"],
-                        "properties": {
-                            "suite": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9-]*$"},
-                            "chain": {"type": "string", "pattern": "^evidence:[a-z0-9-]+:[0-9a-f]+$"},
-                            "stream": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9+.-]*:[^\\s]+$"},
-                            "treeSize": {"type": "integer", "minimum": 1},
-                            "root": {"type": "string", "pattern": "^[a-z0-9-]+:[0-9a-f]+$"},
-                            "seal": {"type": "string", "pattern": "^evidence:[a-z0-9-]+:[0-9a-f]+$"}
-                        }
-                    }
-                }),
-            );
-            let non_empty = schema["nonEmpty"].as_array_mut().unwrap();
-            if !non_empty.iter().any(|v| v == "crossSuiteCitations") {
-                non_empty.push(json!("crossSuiteCitations"));
-            }
-        }
-        let canon = encode_canonical_json(&doc).unwrap().into_bytes();
-        let bref = bytes_ref_for(&canon, HashAlg::Sha384);
+        let bytes = raw.as_bytes();
+        let bref = bytes_ref_for(bytes, HashAlg::Sha384);
         let blob = json!({
             "ref": bref,
-            "base64": STANDARD.encode(&canon),
+            "base64": STANDARD.encode(bytes),
         });
         out.insert(kp.to_string(), (bref, blob));
     }
@@ -1638,21 +1568,38 @@ fn a12_claimed_by_es384_threshold_cap_dropped_algs_and_trusted_roots_without_sta
         "omissions": [],
     });
 
+    let b4_bytes = serde_json::to_vec(&b4).unwrap();
+
+    // Ruling 2: standalone `trusted_roots` without `trusted_chain` MUST be rejected at input
+    // validation (`verify_bundle_bytes` Err / WASM FFI exitCode 2) under `cnsa2-v1`.
     let mut opts_es_only = VerifyOptions::default();
     opts_es_only.trusted_roots = Some([r_hw.keyid.clone()].into_iter().collect());
-    let rep_es_only = verify_bundle_value(&b4, &opts_es_only);
-    assert_eq!(
-        find(&rep_es_only.findings, &l0_es_only_ref, "authority")
-            .unwrap()
-            .code,
-        "no_standing"
-    );
+    assert!(verify_bundle_bytes(&b4_bytes, &opts_es_only).is_err());
 
     let mut opts_hybrid = VerifyOptions::default();
     opts_hybrid.trusted_roots = Some(
         [r_hw.keyid.clone(), r_pqc.keyid.clone()]
             .into_iter()
             .collect(),
+    );
+    assert!(verify_bundle_bytes(&b4_bytes, &opts_hybrid).is_err());
+
+    let ffi_standalone: Value = serde_json::from_slice(&verify_v2_ffi_bytes(
+        &b4_bytes,
+        &serde_json::to_vec(&json!({"trustedRoots": [r_pqc.keyid]})).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(ffi_standalone["ok"], json!(false));
+    assert_eq!(ffi_standalone["exitCode"], json!(2));
+
+    // Direct `verify_bundle_value` defense-in-depth still rejects pure-es384 root standing and
+    // enforces synthetic PQ-dominant threshold on hybrid roots.
+    let rep_es_only = verify_bundle_value(&b4, &opts_es_only);
+    assert_eq!(
+        find(&rep_es_only.findings, &l0_es_only_ref, "authority")
+            .unwrap()
+            .code,
+        "no_standing"
     );
     let rep_hybrid = verify_bundle_value(&b4, &opts_hybrid);
     assert_eq!(
@@ -1840,4 +1787,398 @@ fn a12_foreign_hash_exception_strictly_scoped_to_checkpoint_cross_suite_citation
         !nested_cp_def.validate_body_for_suite(&nested_foreign, &[], Suite::Cnsa2V1),
         "nested crossSuiteCitations inside Checkpoint must not receive foreign-hash exception"
     );
+}
+
+#[test]
+fn a12_top_level_export_arrays_custom_patterns_and_malformed_custom_defs_never_panic() {
+    use r5e_verify_rs::provenance_v2::{Suite, definition::ParsedDefinition};
+
+    let sha256_ev = format!("evidence:sha256:{}", "a".repeat(64));
+    let sha256_bytes = format!("bytes:sha256:{}", "b".repeat(64));
+    let sha256_digest = format!("sha256:{}", "c".repeat(64));
+    let sha256_kid = format!("key:ml-dsa-87:sha256:{}", "d".repeat(64));
+    let sha384_ev = format!("evidence:sha384:{}", "e".repeat(96));
+    let sha384_bytes = format!("bytes:sha384:{}", "f".repeat(96));
+
+    // 1. Foreign `sha256` refs in ANY top-level export array MUST fail §3 with `malformed_bundle`:
+    let bad_bundles = [
+        json!({
+            "format": "r5e.provenance-export/v2",
+            "scope": {"query": {}, "at": []},
+            "records": [], "blobs": [], "keys": [],
+            "seals": [sha256_ev], "checkpoints": [], "proofs": [], "publicationProofs": [], "omissions": []
+        }),
+        json!({
+            "format": "r5e.provenance-export/v2",
+            "scope": {"query": {}, "at": []},
+            "records": [], "blobs": [], "keys": [],
+            "seals": [], "checkpoints": [sha256_ev], "proofs": [], "publicationProofs": [], "omissions": []
+        }),
+        json!({
+            "format": "r5e.provenance-export/v2",
+            "scope": {"query": {}, "at": []},
+            "records": [], "blobs": [], "keys": [],
+            "seals": [], "checkpoints": [], "proofs": [], "publicationProofs": [],
+            "omissions": [{"ref": sha256_bytes, "reason": "withheld"}]
+        }),
+        json!({
+            "format": "r5e.provenance-export/v2",
+            "scope": {"query": {}, "at": []},
+            "records": [], "blobs": [],
+            "keys": [{"keyid": sha256_kid, "algorithm": "ml-dsa-87", "bytes": "AA=="}],
+            "seals": [], "checkpoints": [], "proofs": [], "publicationProofs": [], "omissions": []
+        }),
+        json!({
+            "format": "r5e.provenance-export/v2",
+            "scope": {"query": {}, "at": []},
+            "records": [], "blobs": [], "keys": [], "seals": [], "checkpoints": [], "proofs": [],
+            "publicationProofs": [{"targetProfileRef": sha256_bytes, "commitment": sha384_ev, "proofRef": sha384_bytes}],
+            "omissions": []
+        }),
+        json!({
+            "format": "r5e.provenance-export/v2",
+            "scope": {"query": {}, "at": [{"stream": "urn:r5e:stream:s:1", "seq": 1, "event": sha256_ev}]},
+            "records": [], "blobs": [], "keys": [], "seals": [], "checkpoints": [], "proofs": [],
+            "publicationProofs": [], "omissions": []
+        }),
+        json!({
+            "format": "r5e.provenance-export/v2",
+            "scope": {"query": {}, "at": []},
+            "records": [], "blobs": [], "keys": [], "seals": [], "checkpoints": [],
+            "proofs": [{"record": sha384_ev, "seal": sha384_ev, "index": 0, "siblings": [sha256_digest]}],
+            "publicationProofs": [], "omissions": []
+        }),
+    ];
+    for (idx, b) in bad_bundles.iter().enumerate() {
+        let rep = verify_bundle_value(b, &VerifyOptions::default());
+        assert_eq!(rep.summary.failed, 1, "bad bundle #{idx}");
+        assert_eq!(rep.findings[0].check, "shape", "bad bundle #{idx}");
+        assert_eq!(
+            rep.findings[0].code, "malformed_bundle",
+            "bad bundle #{idx}"
+        );
+    }
+
+    // 2. Arbitrary non-base definition patterns MUST reject foreign `sha256` refs, key IDs,
+    //    cross-chain refs, and hash-tagged digests under `cnsa2-v1`:
+    let arb_def_val = json!({
+        "format": "r5e.kind-definition/v1",
+        "kind": "acme.example/v1/CustomPatterns",
+        "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "ev": {"type": "string", "pattern": "^evidence:(sha256|sha384):[0-9a-f]{64,96}$"},
+                "kid": {"type": "string", "pattern": "^key:[a-z0-9-]+:(sha256|sha384):[0-9a-f]{64,96}$"},
+                "dig": {"type": "string", "pattern": "^(sha256|sha384):[0-9a-f]{64,96}$"},
+                "xref": {"type": "string", "pattern": "^chain:evidence:[a-z0-9-]+:[0-9a-f]+/evidence:[a-z0-9-]+:[0-9a-f]+$"}
+            }
+        }
+    });
+    let arb_def = ParsedDefinition::parse(encode_canonical_json(&arb_def_val).unwrap().as_bytes())
+        .expect("parse arb_def");
+    assert!(!arb_def.validate_body_for_suite(&json!({"ev": sha256_ev}), &[], Suite::Cnsa2V1));
+    assert!(!arb_def.validate_body_for_suite(&json!({"kid": sha256_kid}), &[], Suite::Cnsa2V1));
+    assert!(!arb_def.validate_body_for_suite(&json!({"dig": sha256_digest}), &[], Suite::Cnsa2V1));
+    assert!(!arb_def.validate_body_for_suite(
+        &json!({"xref": format!("chain:{sha256_ev}/{sha384_ev}")}),
+        &[],
+        Suite::Cnsa2V1
+    ));
+    assert!(arb_def.validate_body_for_suite(
+        &json!({
+            "ev": sha384_ev,
+            "kid": format!("key:ml-dsa-87:sha384:{}", "a".repeat(96)),
+            "dig": format!("sha384:{}", "b".repeat(96)),
+            "xref": format!("chain:{sha384_ev}/{sha384_ev}")
+        }),
+        &[],
+        Suite::Cnsa2V1
+    ));
+
+    // 3. Crafted custom `RootsChanged` definition dropping `replaces` + off-stream `RootChangeApproval`
+    //    AND custom `Endorsement` definition with non-string `parent: 123` MUST NEVER panic!
+    let r1 = MlKey::from_seed(95);
+    let r2 = MlKey::from_seed(96);
+    let cust = MlKey::from_seed(97);
+    let defs = make_hash_neutral_defs();
+    let (weak_rc_def_ref, weak_rc_def_blob) = make_blob_384(&json!({
+        "format": "r5e.kind-definition/v1",
+        "kind": "provenance.r5e.io/v2/RootsChanged",
+        "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["authorization", "chain", "roots", "signer", "signerKey", "threshold"],
+            "properties": {
+                "authorization": {"type": "string"},
+                "chain": {"type": "string"},
+                "roots": {"type": "array"},
+                "signer": {"type": "string"},
+                "signerKey": {"type": "object"},
+                "threshold": {"type": "integer"}
+            }
+        }
+    }));
+    let (weak_end_def_ref, weak_end_def_blob) = make_blob_384(&json!({
+        "format": "r5e.kind-definition/v1",
+        "kind": "provenance.r5e.io/v2/Endorsement",
+        "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["parent", "subject", "kinds", "mayEndorse", "notBefore", "notAfter"],
+            "properties": {
+                "parent": {"type": "integer"},
+                "subject": {"type": "string"},
+                "kinds": {"type": "array", "items": {"type": "string"}},
+                "mayEndorse": {"type": "boolean"},
+                "notBefore": {"type": "string"},
+                "notAfter": {"type": "string"}
+            }
+        }
+    }));
+    let (prof_ref, prof_blob) = make_profile(&defs, &[&r1.keyid, &r2.keyid, &cust.keyid], &[]);
+    let (rc_ref, rc_rec) = make_record_384(
+        &json!({
+            "apiVersion": "provenance.r5e.io/v2",
+            "kind": "RootsChanged",
+            "schemaRef": weak_rc_def_ref,
+            "profileRef": prof_ref,
+            "issuer": r1.keyid,
+            "actor": "urn:r5e:actor:root",
+            "stream": "urn:r5e:stream:demo:start",
+            "seq": 3,
+            "previous": sha384_ev,
+            "capturedAt": "2026-12-03T02:00:00Z",
+            "body": {
+                "authorization": "quorum",
+                "chain": sha384_ev,
+                "roots": [{"key": r1.keyid, "publicKey": r1.key_bytes_obj(), "holder": "operator"}],
+                "signer": r1.keyid,
+                "signerKey": r1.key_bytes_obj(),
+                "threshold": 1
+            }
+        }),
+        &[SignerKey::Ml(&r1)],
+    );
+    let (app_ref, app_rec) = make_record_384(
+        &json!({
+            "apiVersion": "provenance.r5e.io/v2",
+            "kind": "RootChangeApproval",
+            "schemaRef": defs["provenance.r5e.io/v2/RootChangeApproval"].0,
+            "profileRef": prof_ref,
+            "issuer": r2.keyid,
+            "actor": "urn:r5e:actor:root",
+            "stream": "urn:r5e:stream:demo:approval:1",
+            "seq": 1,
+            "previous": null,
+            "capturedAt": "2026-12-03T02:00:01Z",
+            "body": {
+                "change": rc_ref,
+                "root": r2.keyid,
+                "custodian": "urn:r5e:custodian:alice",
+                "custodianKey": cust.keyid,
+                "custodianPublicKey": cust.key_bytes_obj()
+            }
+        }),
+        &[SignerKey::Ml(&r2), SignerKey::Ml(&cust)],
+    );
+    let (end_ref, end_rec) = make_record_384(
+        &json!({
+            "apiVersion": "provenance.r5e.io/v2",
+            "kind": "Endorsement",
+            "schemaRef": weak_end_def_ref,
+            "profileRef": prof_ref,
+            "issuer": r1.keyid,
+            "actor": "urn:r5e:actor:root",
+            "stream": "urn:r5e:stream:demo:auth",
+            "seq": 1,
+            "previous": null,
+            "capturedAt": "2026-12-03T02:00:02Z",
+            "body": {
+                "parent": 123,
+                "subject": r2.keyid,
+                "kinds": ["provenance.r5e.io/v2/Observation"],
+                "mayEndorse": false,
+                "notBefore": "2026-12-03T00:00:00Z",
+                "notAfter": "2026-12-04T00:00:00Z"
+            }
+        }),
+        &[SignerKey::Ml(&r1)],
+    );
+    let crafted = json!({
+        "format": "r5e.provenance-export/v2",
+        "scope": {"query": {}, "at": []},
+        "records": [rc_rec, app_rec, end_rec],
+        "blobs": [prof_blob, weak_rc_def_blob, weak_end_def_blob],
+        "keys": [r1.key_json(), r2.key_json(), cust.key_json()],
+        "seals": [],
+        "checkpoints": [],
+        "proofs": [],
+        "publicationProofs": [],
+        "omissions": [],
+    });
+    let mut opts = VerifyOptions::default();
+    opts.trusted_roots = Some([r1.keyid.clone()].into_iter().collect());
+    let rep = verify_bundle_value(&crafted, &opts);
+    assert_eq!(
+        find(&rep.findings, &rc_ref, "body").unwrap().code,
+        "core_definition_mismatch"
+    );
+    assert_eq!(
+        find(&rep.findings, &rc_ref, "start").unwrap().code,
+        "invalid_start_record"
+    );
+    let app_f = find(&rep.findings, &app_ref, "start").unwrap();
+    assert_eq!(app_f.code, "approval_not_for_quorum_change");
+    assert_eq!(app_f.about.as_deref(), Some(rc_ref.as_str()));
+    assert_eq!(
+        find(&rep.findings, &end_ref, "body").unwrap().code,
+        "core_definition_mismatch"
+    );
+    assert_eq!(
+        find(&rep.findings, &end_ref, "authority").unwrap().code,
+        "core_definition_mismatch"
+    );
+}
+
+#[test]
+fn a12_two_reader_extension_trust_r5e_endorsement_and_core_pinning_cli_and_wasm() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let cases_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("r5e-spec")
+        .join("cases");
+    let bin = env!("CARGO_BIN_EXE_recurse_verify");
+
+    // 1. Same signed extension bundle verified by Reader A (trusts Acme namespace) vs Reader B (does not).
+    let dir_a = cases_dir.join("extension-two-reader-trusted-publisher");
+    let dir_b = cases_dir.join("extension-two-reader-untrusted-publisher");
+    let bundle_a = std::fs::read(dir_a.join("bundle.json")).unwrap();
+    let bundle_b = std::fs::read(dir_b.join("bundle.json")).unwrap();
+    assert_eq!(
+        bundle_a, bundle_b,
+        "Reader A and Reader B must verify the exact same bundle"
+    );
+
+    let meta_a: Value =
+        serde_json::from_slice(&std::fs::read(dir_a.join("case.json")).unwrap()).unwrap();
+    let meta_b: Value =
+        serde_json::from_slice(&std::fs::read(dir_b.join("case.json")).unwrap()).unwrap();
+
+    // Reader A exits 0 (established authority) with `definitions[0].r5eEndorsed == false`.
+    let mut cmd_a = Command::new(bin);
+    cmd_a.arg(dir_a.join("bundle.json"));
+    for tp in meta_a["trustedProfiles"].as_array().unwrap() {
+        cmd_a.args(["--trusted-profile", tp.as_str().unwrap()]);
+    }
+    for pub_pin in meta_a["trustedPublishers"].as_array().unwrap() {
+        cmd_a.args(["--trusted-publisher", pub_pin.as_str().unwrap()]);
+    }
+    cmd_a.args(["--trusted-chain", meta_a["trustedChain"].as_str().unwrap()]);
+    let out_a = cmd_a.output().unwrap();
+    assert_eq!(out_a.status.code(), Some(0));
+    let rep_a: Value = serde_json::from_slice(&out_a.stdout).unwrap();
+    assert_eq!(rep_a["summary"]["failed"], 0);
+    assert_eq!(rep_a["summary"]["incomplete"], 0);
+    assert_eq!(rep_a["definitions"].as_array().unwrap().len(), 1);
+    assert_eq!(rep_a["definitions"][0]["r5eEndorsed"], false);
+    assert!(rep_a["definitions"][0]["r5eEndorsementRef"].is_null());
+
+    // Reader B exits 3 (signature ok, authority unestablished) and sees the exact same `definitions` entry.
+    let mut cmd_b = Command::new(bin);
+    cmd_b.arg(dir_b.join("bundle.json"));
+    for tp in meta_b["trustedProfiles"].as_array().unwrap() {
+        cmd_b.args(["--trusted-profile", tp.as_str().unwrap()]);
+    }
+    for pub_pin in meta_b["trustedPublishers"].as_array().unwrap() {
+        cmd_b.args(["--trusted-publisher", pub_pin.as_str().unwrap()]);
+    }
+    cmd_b.args(["--trusted-chain", meta_b["trustedChain"].as_str().unwrap()]);
+    let out_b = cmd_b.output().unwrap();
+    assert_eq!(out_b.status.code(), Some(3));
+    let rep_b: Value = serde_json::from_slice(&out_b.stdout).unwrap();
+    assert_eq!(rep_b["definitions"], rep_a["definitions"]);
+    assert!(
+        rep_b["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "authority" && f["code"] == "unauthenticated_definition")
+    );
+
+    // 2. R5E-endorsed extension bundle: CLI `--r5e-endorser` sets `r5eEndorsed: true` for BOTH
+    //    Reader A (with Acme publisher trust -> exit 0) AND Reader B (without Acme trust -> exit 3,
+    //    authority still `unauthenticated_definition` because R5E endorsement is a separate claim).
+    let dir_r5e = cases_dir.join("extension-two-reader-r5e-endorsed");
+    let meta_r5e: Value =
+        serde_json::from_slice(&std::fs::read(dir_r5e.join("case.json")).unwrap()).unwrap();
+    let r5e_endorser = meta_r5e["r5eEndorsers"][0].as_str().unwrap();
+
+    let mut cmd_r5e_a = Command::new(bin);
+    cmd_r5e_a.arg(dir_r5e.join("bundle.json"));
+    for tp in meta_r5e["trustedProfiles"].as_array().unwrap() {
+        cmd_r5e_a.args(["--trusted-profile", tp.as_str().unwrap()]);
+    }
+    for pub_pin in meta_r5e["trustedPublishers"].as_array().unwrap() {
+        cmd_r5e_a.args(["--trusted-publisher", pub_pin.as_str().unwrap()]);
+    }
+    cmd_r5e_a
+        .args([
+            "--trusted-chain",
+            meta_r5e["trustedChain"].as_str().unwrap(),
+        ])
+        .args(["--r5e-endorser", r5e_endorser]);
+    let out_r5e_a = cmd_r5e_a.output().unwrap();
+    assert_eq!(out_r5e_a.status.code(), Some(0));
+    let rep_r5e_a: Value = serde_json::from_slice(&out_r5e_a.stdout).unwrap();
+    assert_eq!(rep_r5e_a["definitions"][0]["r5eEndorsed"], true);
+    assert!(rep_r5e_a["definitions"][0]["r5eEndorsementRef"].is_string());
+
+    // Reader B trusts only `r5e.io` publisher + `--r5e-endorser`, NOT Acme's namespace:
+    let mut cmd_r5e_b = Command::new(bin);
+    cmd_r5e_b.arg(dir_r5e.join("bundle.json"));
+    for tp in meta_r5e["trustedProfiles"].as_array().unwrap() {
+        cmd_r5e_b.args(["--trusted-profile", tp.as_str().unwrap()]);
+    }
+    for pub_pin in meta_r5e["trustedPublishers"].as_array().unwrap() {
+        let s = pub_pin.as_str().unwrap();
+        if s.ends_with("=r5e.io") {
+            cmd_r5e_b.args(["--trusted-publisher", s]);
+        }
+    }
+    cmd_r5e_b
+        .args([
+            "--trusted-chain",
+            meta_r5e["trustedChain"].as_str().unwrap(),
+        ])
+        .args(["--r5e-endorser", r5e_endorser]);
+    let out_r5e_b = cmd_r5e_b.output().unwrap();
+    assert_eq!(out_r5e_b.status.code(), Some(3));
+    let rep_r5e_b: Value = serde_json::from_slice(&out_r5e_b.stdout).unwrap();
+    assert_eq!(rep_r5e_b["definitions"], rep_r5e_a["definitions"]);
+    assert!(
+        rep_r5e_b["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "authority" && f["code"] == "unauthenticated_definition")
+    );
+
+    // 3. Invalid `--r5e-endorser` with `=` exits 2 in both CLI and WASM FFI.
+    let out_bad_end = Command::new(bin)
+        .arg(dir_r5e.join("bundle.json"))
+        .args(["--r5e-endorser", "key:ml-dsa-87:sha384:00=r5e.io"])
+        .output()
+        .unwrap();
+    assert_eq!(out_bad_end.status.code(), Some(2));
+    let ffi_bad_end: Value = serde_json::from_slice(&verify_v2_ffi_bytes(
+        &bundle_a,
+        br#"{"r5eEndorsers":["key:ml-dsa-87:sha384:00=r5e.io"]}"#,
+    ))
+    .unwrap();
+    assert_eq!(ffi_bad_end["ok"], json!(false));
+    assert_eq!(ffi_bad_end["exitCode"], json!(2));
 }
