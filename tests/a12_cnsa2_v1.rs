@@ -1668,3 +1668,176 @@ fn a12_claimed_by_es384_threshold_cap_dropped_algs_and_trusted_roots_without_sta
         "ok"
     );
 }
+
+#[test]
+fn a12_foreign_hash_exception_strictly_scoped_to_checkpoint_cross_suite_citations() {
+    use r5e_verify_rs::provenance_v2::{Suite, definition::ParsedDefinition};
+
+    let sha256_ev = format!("evidence:sha256:{}", "a".repeat(64));
+    let sha256_digest = format!("sha256:{}", "b".repeat(64));
+    let sha384_ev = format!("evidence:sha384:{}", "c".repeat(96));
+
+    // 1. Custom extension kind with a top-level `crossSuiteCitations` property MUST reject
+    //    foreign `sha256` refs under `cnsa2-v1` (exception belongs strictly to
+    //    `provenance.r5e.io/v2/Checkpoint.body.crossSuiteCitations[*]`).
+    let custom_def_val = json!({
+        "format": "r5e.kind-definition/v1",
+        "kind": "acme.example/v1/CitationLike",
+        "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["crossSuiteCitations"],
+            "properties": {
+                "crossSuiteCitations": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["suite", "chain", "stream", "treeSize", "root"],
+                        "properties": {
+                            "suite": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9-]*$"},
+                            "chain": {"type": "string", "pattern": "^evidence:[a-z0-9-]+:[0-9a-f]+$"},
+                            "stream": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9+.-]*:[^\\s]+$"},
+                            "treeSize": {"type": "integer", "minimum": 1},
+                            "root": {"type": "string", "pattern": "^[a-z0-9-]+:[0-9a-f]+$"}
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let custom_def_bytes = encode_canonical_json(&custom_def_val).unwrap().into_bytes();
+    let custom_def = ParsedDefinition::parse(&custom_def_bytes).expect("parse custom def");
+    let foreign_body = json!({
+        "crossSuiteCitations": [{
+            "suite": "r5e.suite/v2-sha256",
+            "chain": sha256_ev,
+            "stream": "urn:r5e:stream:old:main",
+            "treeSize": 1,
+            "root": sha256_digest,
+        }]
+    });
+    assert!(
+        !custom_def.validate_body_for_suite(&foreign_body, &[], Suite::Cnsa2V1),
+        "non-Checkpoint kind must not receive foreign-hash exception on crossSuiteCitations"
+    );
+
+    // 2. End-to-end bundle check: custom extension record with `crossSuiteCitations` carrying a
+    //    legacy `sha256` ref MUST fail Layer 2 `body` (`body_does_not_match_definition`).
+    let (custom_def_ref, custom_def_blob) = make_blob_384(&custom_def_val);
+    let actor = MlKey::from_seed(91);
+    let mut defs = make_hash_neutral_defs();
+    defs.insert(
+        "acme.example/v1/CitationLike".to_string(),
+        (custom_def_ref.clone(), custom_def_blob.clone()),
+    );
+    let (prof_ref, prof_blob) = make_profile(&defs, &[&actor.keyid], &[]);
+    let (rec_ref, rec) = make_record_384(
+        &json!({
+            "apiVersion": "acme.example/v1",
+            "kind": "CitationLike",
+            "schemaRef": custom_def_ref,
+            "profileRef": prof_ref,
+            "issuer": actor.keyid,
+            "actor": "urn:r5e:actor:custom",
+            "stream": "urn:r5e:stream:custom:1",
+            "seq": 1,
+            "previous": null,
+            "capturedAt": "2026-12-03T01:00:00Z",
+            "body": foreign_body,
+        }),
+        &[SignerKey::Ml(&actor)],
+    );
+    let bundle = json!({
+        "format": "r5e.provenance-export/v2",
+        "scope": {"query": {}, "at": []},
+        "records": [rec],
+        "blobs": [prof_blob, custom_def_blob],
+        "keys": [actor.key_json()],
+        "seals": [],
+        "checkpoints": [],
+        "proofs": [],
+        "publicationProofs": [],
+        "omissions": [],
+    });
+    let rep = verify_bundle_value(&bundle, &VerifyOptions::default());
+    let bf = find(&rep.findings, &rec_ref, "body").unwrap();
+    assert_eq!(bf.result, "failed");
+    assert_eq!(bf.code, "body_does_not_match_definition");
+
+    // 3. `provenance.r5e.io/v2/Checkpoint` allows foreign hash strictly on direct
+    //    `body.crossSuiteCitations[*]` fields, NEVER on `body.seals`, `body.previous`,
+    //    or any nested property named `crossSuiteCitations`.
+    let cp_def_bytes =
+        include_bytes!("../vendor/provenance-v2/definitions/provenance.r5e.io/v2/Checkpoint.json");
+    let cp_def = ParsedDefinition::parse(cp_def_bytes).expect("parse Checkpoint def");
+    let cp_valid = json!({
+        "seals": [sha384_ev],
+        "crossSuiteCitations": [{
+            "suite": "r5e.suite/v2-sha256",
+            "chain": sha256_ev,
+            "stream": "urn:r5e:stream:old:main",
+            "treeSize": 4,
+            "root": sha256_digest,
+        }]
+    });
+    assert!(cp_def.validate_body_for_suite(&cp_valid, &[], Suite::Cnsa2V1));
+
+    let cp_bad_seal = json!({
+        "seals": [sha256_ev],
+        "crossSuiteCitations": [{
+            "suite": "r5e.suite/v2-sha256",
+            "chain": sha256_ev,
+            "stream": "urn:r5e:stream:old:main",
+            "treeSize": 4,
+            "root": sha256_digest,
+        }]
+    });
+    assert!(!cp_def.validate_body_for_suite(&cp_bad_seal, &[], Suite::Cnsa2V1));
+
+    // Nested `crossSuiteCitations` inside another property of a `Checkpoint`-shaped def MUST fail!
+    let nested_cp_def_val = json!({
+        "format": "r5e.kind-definition/v1",
+        "kind": "provenance.r5e.io/v2/Checkpoint",
+        "schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["wrapper"],
+            "properties": {
+                "wrapper": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["crossSuiteCitations"],
+                    "properties": {
+                        "crossSuiteCitations": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["chain"],
+                                "properties": {
+                                    "chain": {"type": "string", "pattern": "^evidence:[a-z0-9-]+:[0-9a-f]+$"}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let nested_cp_def = ParsedDefinition::parse(
+        encode_canonical_json(&nested_cp_def_val)
+            .unwrap()
+            .as_bytes(),
+    )
+    .expect("parse nested Checkpoint def");
+    let nested_foreign = json!({
+        "wrapper": {
+            "crossSuiteCitations": [{"chain": sha256_ev}]
+        }
+    });
+    assert!(
+        !nested_cp_def.validate_body_for_suite(&nested_foreign, &[], Suite::Cnsa2V1),
+        "nested crossSuiteCitations inside Checkpoint must not receive foreign-hash exception"
+    );
+}

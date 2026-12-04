@@ -6,15 +6,18 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
 
-fn vectors_cases_dir() -> PathBuf {
+fn vectors_root_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("R5E_PROVENANCE_VECTORS_DIR") {
-        return PathBuf::from(dir).join("cases");
+        return PathBuf::from(dir);
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("workspace parent")
         .join("r5e-spec")
-        .join("cases")
+}
+
+fn vectors_cases_dir() -> PathBuf {
+    vectors_root_dir().join("cases")
 }
 
 #[test]
@@ -30,8 +33,8 @@ fn all_provenance_v2_vector_cases_match_expected_reports() {
 
     assert_eq!(
         entries.len(),
-        64,
-        "expected exactly 64 A12 r5e.suite/cnsa2-v1 conformance vector directories"
+        65,
+        "expected exactly 65 A12 r5e.suite/cnsa2-v1 conformance vector directories"
     );
 
     let mut failures = Vec::new();
@@ -271,4 +274,74 @@ fn r5e_api_block0_profile_is_strictly_opt_in_and_matches_canonical_report() {
         format!("{:x}", Sha256::digest(ffi_canon.as_bytes())),
         expected_sha256
     );
+}
+
+fn decode_hex_bytes(s: &str) -> Vec<u8> {
+    assert!(s.len().is_multiple_of(2), "even hex length");
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let hi = (chunk[0] as char).to_digit(16).expect("hex digit") as u8;
+        let lo = (chunk[1] as char).to_digit(16).expect("hex digit") as u8;
+        out.push((hi << 4) | lo);
+    }
+    out
+}
+
+#[test]
+fn nist_acvp_ml_dsa_87_sigver_vectors_pass() {
+    use r5e_verify_rs::provenance_v2::crypto::{
+        verify_ml_dsa_87_external_mu, verify_ml_dsa_87_with_context,
+    };
+
+    let acvp_path = vectors_root_dir()
+        .join("vectors")
+        .join("nist-acvp-ml-dsa-87-sigver.json");
+    let doc: Value = serde_json::from_slice(&fs::read(&acvp_path).expect("read NIST ACVP vectors"))
+        .expect("parse NIST ACVP vectors");
+    assert_eq!(doc["algorithm"], "ML-DSA");
+    assert_eq!(doc["mode"], "sigVer");
+    assert_eq!(doc["revision"], "FIPS204");
+    assert_eq!(doc["parameterSet"], "ML-DSA-87");
+
+    let mut total = 0usize;
+    let mut passed_count = 0usize;
+    let mut failed_count = 0usize;
+
+    for group in doc["testGroups"].as_array().expect("testGroups") {
+        let tg_id = group["tgId"].as_u64().expect("tgId");
+        let external_mu = group["externalMu"].as_bool().expect("externalMu");
+        for tc in group["tests"].as_array().expect("tests") {
+            let tc_id = tc["tcId"].as_u64().expect("tcId");
+            let expected = tc["testPassed"].as_bool().expect("testPassed");
+            let pk = decode_hex_bytes(tc["pk"].as_str().expect("pk"));
+            let sig = decode_hex_bytes(tc["signature"].as_str().expect("signature"));
+
+            let actual = if external_mu {
+                let mu = decode_hex_bytes(tc["mu"].as_str().expect("mu"));
+                verify_ml_dsa_87_external_mu(&pk, &sig, &mu)
+            } else {
+                let msg = decode_hex_bytes(tc["message"].as_str().expect("message"));
+                let ctx = decode_hex_bytes(tc.get("context").and_then(Value::as_str).unwrap_or(""));
+                verify_ml_dsa_87_with_context(&pk, &sig, &msg, &ctx)
+            };
+
+            assert_eq!(
+                actual,
+                expected,
+                "NIST ACVP ML-DSA-87 sigVer mismatch on tgId={tg_id} tcId={tc_id} (reason={:?})",
+                tc.get("reason")
+            );
+            total += 1;
+            if expected {
+                passed_count += 1;
+            } else {
+                failed_count += 1;
+            }
+        }
+    }
+
+    assert_eq!(total, 30, "expected 30 upstream NIST ACVP sigVer cases");
+    assert_eq!(passed_count, 6, "expected 6 positive ACVP cases");
+    assert_eq!(failed_count, 24, "expected 24 negative ACVP cases");
 }

@@ -44,8 +44,21 @@ fn classify_pattern(pat: &str) -> PatternHint {
     }
 }
 
-fn is_cross_suite_citation_field(prop_name: &str) -> bool {
-    prop_name == "crossSuiteCitations"
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForeignHashScope {
+    /// Standard suite-locked validation: foreign hash tags are rejected.
+    Forbidden,
+    /// Top-level `body` object of `provenance.r5e.io/v2/Checkpoint`: only its
+    /// direct `crossSuiteCitations` property enters the citation array scope.
+    CheckpointBodyRoot,
+    /// Direct `Checkpoint.body.crossSuiteCitations` array: its items enter the
+    /// citation object scope.
+    CheckpointCitationsArray,
+    /// Direct `Checkpoint.body.crossSuiteCitations[*]` object: its direct scalar
+    /// fields permit foreign hash tags per A12 §5.1.
+    CheckpointCitationItem,
+    /// Direct scalar field value inside `Checkpoint.body.crossSuiteCitations[*]`.
+    CheckpointCitationField,
 }
 
 const ALLOWED_SCHEMA_KEYS: [&str; 24] = [
@@ -660,7 +673,12 @@ impl ParsedDefinition {
     }
 
     pub fn validate_body_for_suite(&self, body: &Value, signers: &[String], suite: Suite) -> bool {
-        validate_value(&self.schema, body, signers, suite, false)
+        let initial_scope = if self.kind == "provenance.r5e.io/v2/Checkpoint" {
+            ForeignHashScope::CheckpointBodyRoot
+        } else {
+            ForeignHashScope::Forbidden
+        };
+        validate_value(&self.schema, body, signers, suite, initial_scope)
     }
 }
 
@@ -751,9 +769,10 @@ fn validate_value(
     value: &Value,
     signers: &[String],
     suite: Suite,
-    allow_foreign_hash: bool,
+    foreign_scope: ForeignHashScope,
 ) -> bool {
     let hash_alg = suite.hash_alg();
+    let allow_foreign_hash = foreign_scope == ForeignHashScope::CheckpointCitationField;
     if !matches_def_types(&node.types, value) {
         return false;
     }
@@ -859,9 +878,15 @@ fn validate_value(
             }
         }
         Value::Array(arr) => {
+            let item_scope = match foreign_scope {
+                ForeignHashScope::CheckpointCitationsArray => {
+                    ForeignHashScope::CheckpointCitationItem
+                }
+                _ => ForeignHashScope::Forbidden,
+            };
             if let Some(items_node) = &node.items {
                 for item in arr {
-                    if !validate_value(items_node, item, signers, suite, allow_foreign_hash) {
+                    if !validate_value(items_node, item, signers, suite, item_scope) {
                         return false;
                     }
                 }
@@ -897,8 +922,16 @@ fn validate_value(
             }
             for (k, prop_node) in &node.properties {
                 if let Some(v) = obj.get(k) {
-                    let child_foreign = allow_foreign_hash || is_cross_suite_citation_field(k);
-                    if !validate_value(prop_node, v, signers, suite, child_foreign) {
+                    let child_scope = match foreign_scope {
+                        ForeignHashScope::CheckpointBodyRoot if k == "crossSuiteCitations" => {
+                            ForeignHashScope::CheckpointCitationsArray
+                        }
+                        ForeignHashScope::CheckpointCitationItem => {
+                            ForeignHashScope::CheckpointCitationField
+                        }
+                        _ => ForeignHashScope::Forbidden,
+                    };
+                    if !validate_value(prop_node, v, signers, suite, child_scope) {
                         return false;
                     }
                 }
@@ -906,7 +939,13 @@ fn validate_value(
             if let Some(values_node) = &node.values {
                 for (k, v) in obj {
                     if !node.properties.contains_key(k)
-                        && !validate_value(values_node, v, signers, suite, allow_foreign_hash)
+                        && !validate_value(
+                            values_node,
+                            v,
+                            signers,
+                            suite,
+                            ForeignHashScope::Forbidden,
+                        )
                     {
                         return false;
                     }

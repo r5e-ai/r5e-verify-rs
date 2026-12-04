@@ -167,29 +167,51 @@ pub fn verify_signature_for_suite(
     verify_signature(alg, pk, sig, msg)
 }
 
+/// FIPS 204 `ML-DSA.Verify(pk, M, sig, ctx)` for ML-DSA-87 with strict wire-length,
+/// `Hint::bit_unpack` canonicality, and `||z||_inf < gamma1 - beta` enforcement.
+pub fn verify_ml_dsa_87_with_context(pk: &[u8], sig: &[u8], msg: &[u8], ctx: &[u8]) -> bool {
+    if pk.len() != ML_DSA_87_PK_LEN || sig.len() != ML_DSA_87_SIG_LEN || ctx.len() > 255 {
+        return false;
+    }
+    let Ok(enc_pk) = EncodedVerifyingKey::<MlDsa87>::try_from(pk) else {
+        return false;
+    };
+    // `Signature::try_from` enforces exact length (4,627 bytes), strict FIPS 204
+    // `Hint::bit_unpack` canonicality (monotonic cuts, <= omega, zero padding,
+    // strictly increasing per-polynomial indices), and `||z||_inf < gamma1 - beta`.
+    let Ok(signature) = MlDsaSignature::<MlDsa87>::try_from(sig) else {
+        return false;
+    };
+    let vk = MlDsaVerifyingKey::<MlDsa87>::decode(&enc_pk);
+    vk.verify_with_context(msg, ctx, &signature)
+}
+
+/// FIPS 204 `ML-DSA.Verify` for ML-DSA-87 with a pre-computed 64-byte external-μ digest.
+pub fn verify_ml_dsa_87_external_mu(pk: &[u8], sig: &[u8], mu: &[u8]) -> bool {
+    if pk.len() != ML_DSA_87_PK_LEN || sig.len() != ML_DSA_87_SIG_LEN {
+        return false;
+    }
+    let Ok(mu_arr): Result<[u8; 64], _> = mu.try_into() else {
+        return false;
+    };
+    let Ok(enc_pk) = EncodedVerifyingKey::<MlDsa87>::try_from(pk) else {
+        return false;
+    };
+    let Ok(signature) = MlDsaSignature::<MlDsa87>::try_from(sig) else {
+        return false;
+    };
+    let vk = MlDsaVerifyingKey::<MlDsa87>::decode(&enc_pk);
+    vk.verify_mu(&mu_arr.into(), &signature)
+}
+
 /// Algorithm-specific signature verification with strict FIPS 204 / low-S / canonical checks.
 pub fn verify_signature(alg: &str, pk: &[u8], sig: &[u8], msg: &[u8]) -> bool {
     if !is_key_admissible(alg, pk) {
         return false;
     }
     match alg {
-        "ml-dsa-87" => {
-            if pk.len() != ML_DSA_87_PK_LEN || sig.len() != ML_DSA_87_SIG_LEN {
-                return false;
-            }
-            let Ok(enc_pk) = EncodedVerifyingKey::<MlDsa87>::try_from(pk) else {
-                return false;
-            };
-            // `Signature::try_from` enforces exact length (4,627 bytes), strict FIPS 204
-            // `Hint::bit_unpack` canonicality (monotonic cuts, <= omega, zero padding,
-            // strictly increasing per-polynomial indices), and `||z||_inf < gamma1 - beta`.
-            let Ok(signature) = MlDsaSignature::<MlDsa87>::try_from(sig) else {
-                return false;
-            };
-            let vk = MlDsaVerifyingKey::<MlDsa87>::decode(&enc_pk);
-            // FIPS 204 `ML-DSA.Verify(pk, M, sig, ctx = "")` over DSSEv1 PAE bytes.
-            vk.verify_with_context(msg, &[], &signature)
-        }
+        // FIPS 204 `ML-DSA.Verify(pk, M, sig, ctx = "")` over DSSEv1 PAE bytes.
+        "ml-dsa-87" => verify_ml_dsa_87_with_context(pk, sig, msg, &[]),
         "es384" => {
             if sig.len() != 96 {
                 return false;
