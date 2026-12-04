@@ -33,8 +33,8 @@ fn all_provenance_v2_vector_cases_match_expected_reports() {
 
     assert_eq!(
         entries.len(),
-        84,
-        "expected exactly 84 A12 r5e.suite/cnsa2-v1 conformance vector directories"
+        85,
+        "expected exactly 85 A12 r5e.suite/cnsa2-v1 conformance vector directories"
     );
 
     let mut failures = Vec::new();

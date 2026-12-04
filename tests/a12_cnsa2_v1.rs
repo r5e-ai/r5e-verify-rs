@@ -2053,22 +2053,31 @@ fn a12_two_reader_extension_trust_r5e_endorsement_and_core_pinning_cli_and_wasm(
         .join("cases");
     let bin = env!("CARGO_BIN_EXE_recurse_verify");
 
-    // 1. Same signed extension bundle verified by Reader A (trusts Acme namespace) vs Reader B (does not).
+    // 1. Same sealed signed extension bundle verified by Reader A (trusts Acme namespace),
+    //    Reader B (wrong namespace), and Reader C (zero publisher pins).
     let dir_a = cases_dir.join("extension-two-reader-trusted-publisher");
     let dir_b = cases_dir.join("extension-two-reader-untrusted-publisher");
+    let dir_c = cases_dir.join("extension-two-reader-no-publisher-pin");
     let bundle_a = std::fs::read(dir_a.join("bundle.json")).unwrap();
     let bundle_b = std::fs::read(dir_b.join("bundle.json")).unwrap();
+    let bundle_c = std::fs::read(dir_c.join("bundle.json")).unwrap();
     assert_eq!(
         bundle_a, bundle_b,
         "Reader A and Reader B must verify the exact same bundle"
+    );
+    assert_eq!(
+        bundle_a, bundle_c,
+        "Reader A and Reader C (zero publisher pins) must verify the exact same bundle"
     );
 
     let meta_a: Value =
         serde_json::from_slice(&std::fs::read(dir_a.join("case.json")).unwrap()).unwrap();
     let meta_b: Value =
         serde_json::from_slice(&std::fs::read(dir_b.join("case.json")).unwrap()).unwrap();
+    let meta_c: Value =
+        serde_json::from_slice(&std::fs::read(dir_c.join("case.json")).unwrap()).unwrap();
 
-    // Reader A exits 0 (established authority) with `definitions[0].r5eEndorsed == false`.
+    // Reader A exits 0 (established authority, epoch: ok, membership: ok) with `definitions[0].r5eEndorsed == false`.
     let mut cmd_a = Command::new(bin);
     cmd_a.arg(dir_a.join("bundle.json"));
     for tp in meta_a["trustedProfiles"].as_array().unwrap() {
@@ -2086,8 +2095,22 @@ fn a12_two_reader_extension_trust_r5e_endorsement_and_core_pinning_cli_and_wasm(
     assert_eq!(rep_a["definitions"].as_array().unwrap().len(), 1);
     assert_eq!(rep_a["definitions"][0]["r5eEndorsed"], false);
     assert!(rep_a["definitions"][0]["r5eEndorsementRef"].is_null());
+    assert!(
+        rep_a["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "epoch" && f["result"] == "ok")
+    );
+    assert!(
+        rep_a["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "membership" && f["result"] == "ok")
+    );
 
-    // Reader B exits 3 (signature ok, authority unestablished) and sees the exact same `definitions` entry.
+    // Reader B (wrong namespace) exits 3 (signature/epoch/membership ok, authority unestablished) and sees identical `definitions`.
     let mut cmd_b = Command::new(bin);
     cmd_b.arg(dir_b.join("bundle.json"));
     for tp in meta_b["trustedProfiles"].as_array().unwrap() {
@@ -2107,6 +2130,48 @@ fn a12_two_reader_extension_trust_r5e_endorsement_and_core_pinning_cli_and_wasm(
             .unwrap()
             .iter()
             .any(|f| f["check"] == "authority" && f["code"] == "unauthenticated_definition")
+    );
+    assert!(
+        rep_b["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "membership" && f["result"] == "ok")
+    );
+
+    // Reader C (zero `--trusted-publisher` pins) exits 3 (start/epoch/membership ok, authority unestablished) and sees identical `definitions`.
+    assert!(meta_c["trustedPublishers"].as_array().unwrap().is_empty());
+    let mut cmd_c = Command::new(bin);
+    cmd_c.arg(dir_c.join("bundle.json"));
+    for tp in meta_c["trustedProfiles"].as_array().unwrap() {
+        cmd_c.args(["--trusted-profile", tp.as_str().unwrap()]);
+    }
+    cmd_c.args(["--trusted-chain", meta_c["trustedChain"].as_str().unwrap()]);
+    let out_c = cmd_c.output().unwrap();
+    assert_eq!(out_c.status.code(), Some(3));
+    let rep_c: Value = serde_json::from_slice(&out_c.stdout).unwrap();
+    assert_eq!(rep_c["summary"]["failed"], 0);
+    assert_eq!(rep_c["definitions"], rep_a["definitions"]);
+    assert!(
+        rep_c["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "authority" && f["code"] == "unauthenticated_definition")
+    );
+    assert!(
+        rep_c["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "epoch" && f["result"] == "ok")
+    );
+    assert!(
+        rep_c["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["check"] == "membership" && f["result"] == "ok")
     );
 
     // 2. R5E-endorsed extension bundle: CLI `--r5e-endorser` sets `r5eEndorsed: true` for BOTH
