@@ -14,23 +14,23 @@
           "type": "string"
         },
         "BytesRef": {
-          "pattern": "^bytes:sha256:[0-9a-f]{64}$",
+          "pattern": "^bytes:[a-z0-9-]+:[0-9a-f]+$",
           "type": "string"
         },
         "Digest": {
-          "pattern": "^sha256:[0-9a-f]{64}$",
+          "pattern": "^[a-z0-9-]+:[0-9a-f]+$",
           "type": "string"
         },
         "EventRef": {
-          "pattern": "^event:sha256:[0-9a-f]{64}$",
+          "pattern": "^event:[a-z0-9-]+:[0-9a-f]+$",
           "type": "string"
         },
         "EvidenceRef": {
-          "pattern": "^evidence:sha256:[0-9a-f]{64}$",
+          "pattern": "^evidence:[a-z0-9-]+:[0-9a-f]+$",
           "type": "string"
         },
         "ExactRef": {
-          "pattern": "^(?:evidence|bytes|event):sha256:[0-9a-f]{64}$",
+          "pattern": "^(?:evidence|bytes|event):[a-z0-9-]+:[0-9a-f]+$",
           "type": "string"
         },
         "Frontier": {
@@ -97,7 +97,7 @@
           ]
         },
         "KeyID": {
-          "pattern": "^key:[a-z0-9-]+:sha256:[0-9a-f]{64}$",
+          "pattern": "^key:[a-z0-9-]+:[a-z0-9-]+:[0-9a-f]+$",
           "type": "string"
         },
         "Position": {

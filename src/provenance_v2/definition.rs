@@ -1,12 +1,160 @@
 use super::canonical::{
-    decode_strict_base64, encode_canonical_json, is_bytes_ref, is_event_ref, is_evidence_ref,
-    parse_canonical_json, parse_rfc3339_instant, parse_v2_integer,
+    decode_strict_base64, encode_canonical_json, is_bytes_ref_for, is_event_ref_for,
+    is_evidence_ref_for, is_keyid_for_suite, parse_canonical_json, parse_rfc3339_instant,
+    parse_v2_integer,
 };
-use super::crypto::{compute_keyid, is_key_admissible, is_registered_algorithm};
+use super::crypto::{
+    compute_keyid_for_suite, is_key_admissible_for_suite, is_registered_algorithm_for_suite,
+};
+use super::suite::{DigestBytes, HashAlg, Suite};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 const TIMESTAMP_PATTERN: &str = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatternHint {
+    Plain,
+    Timestamp,
+    HashNeutralBytesRef,
+    HashNeutralEvidenceRef,
+    HashNeutralEventRef,
+    HashNeutralExactRef,
+    HashNeutralKeyId,
+    HashNeutralDigest,
+    HashNeutralDefinitionRef,
+}
+
+fn classify_pattern(pat: &str) -> PatternHint {
+    match pat {
+        TIMESTAMP_PATTERN => PatternHint::Timestamp,
+        "^bytes:[a-z0-9-]+:[0-9a-f]+$" => PatternHint::HashNeutralBytesRef,
+        "^evidence:[a-z0-9-]+:[0-9a-f]+$" => PatternHint::HashNeutralEvidenceRef,
+        "^event:[a-z0-9-]+:[0-9a-f]+$" => PatternHint::HashNeutralEventRef,
+        "^(bytes|evidence|event):[a-z0-9-]+:[0-9a-f]+$"
+        | "^(?:bytes|evidence|event):[a-z0-9-]+:[0-9a-f]+$"
+        | "^(evidence|bytes|event):[a-z0-9-]+:[0-9a-f]+$"
+        | "^(?:evidence|bytes|event):[a-z0-9-]+:[0-9a-f]+$" => PatternHint::HashNeutralExactRef,
+        "^key:[a-z0-9-]+:[a-z0-9-]+:[0-9a-f]+$" => PatternHint::HashNeutralKeyId,
+        "^[a-z0-9-]+:[0-9a-f]+$" => PatternHint::HashNeutralDigest,
+        "^bytes:[a-z0-9-]+:[0-9a-f]+#[a-z0-9.-]+/v[0-9a-z]+/[A-Za-z0-9]+$" => {
+            PatternHint::HashNeutralDefinitionRef
+        }
+        _ => PatternHint::Plain,
+    }
+}
+
+/// Value-based suite enforcement for arbitrary non-base definition `pattern` fields
+/// outside `Checkpoint.body.crossSuiteCitations[*].{chain,root,seal}` (A12 §5.1).
+/// Rejects foreign hash tags/lengths on typed refs, cross-chain refs, key IDs, and
+/// known hash-tagged digests regardless of how a custom definition wrote its regex.
+fn custom_pattern_value_matches_suite(s: &str, suite: Suite) -> bool {
+    let hash_alg = suite.hash_alg();
+    let is_lower_hex_nonempty = |hex: &str| {
+        !hex.is_empty()
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    let is_tag = |tag: &str| {
+        !tag.is_empty()
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let is_alg_segment = |seg: &str| {
+        !seg.is_empty()
+            && seg.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+    };
+
+    // 1. Cross-chain ref: `chain:evidence:<hash>:<hex>/(bytes|evidence|event):<hash>:<hex>`
+    if let Some(rest) = s.strip_prefix("chain:")
+        && let Some((lhs, rhs)) = rest.split_once('/')
+        && let Some(lhs_after) = lhs.strip_prefix("evidence:")
+        && let Some((l_hash, l_hex)) = lhs_after.split_once(':')
+        && is_tag(l_hash)
+        && is_lower_hex_nonempty(l_hex)
+        && let Some((r_prefix, r_after)) = rhs.split_once(':')
+        && matches!(r_prefix, "bytes" | "evidence" | "event")
+        && let Some((r_hash, r_hex)) = r_after.split_once(':')
+        && is_tag(r_hash)
+        && is_lower_hex_nonempty(r_hex)
+    {
+        return l_hash == hash_alg.tag()
+            && l_hex.len() == hash_alg.hex_len()
+            && r_hash == hash_alg.tag()
+            && r_hex.len() == hash_alg.hex_len();
+    }
+
+    // 2. Typed ref (with optional `#...` suffix): `(bytes|evidence|event):<hash>:<hex>(#.*)?`
+    if let Some((prefix, rest)) = s.split_once(':')
+        && matches!(prefix, "bytes" | "evidence" | "event")
+    {
+        let main_part = rest.split_once('#').map_or(rest, |(left, _)| left);
+        if let Some((h_tag, hex)) = main_part.split_once(':')
+            && is_tag(h_tag)
+            && is_lower_hex_nonempty(hex)
+        {
+            return h_tag == hash_alg.tag() && hex.len() == hash_alg.hex_len();
+        }
+    }
+
+    // 3. Key ID: `key:<alg>:<hash>:<hex>`
+    if let Some(rest) = s.strip_prefix("key:") {
+        let mut parts = rest.split(':');
+        if let (Some(alg), Some(h_tag), Some(hex), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && is_alg_segment(alg)
+            && is_tag(h_tag)
+            && is_lower_hex_nonempty(hex)
+        {
+            return is_keyid_for_suite(s, suite);
+        }
+    }
+
+    // 4. Known hash-tagged digest: `<known_hash>:<hex{16,}>`
+    if let Some((h_tag, hex)) = s.split_once(':')
+        && matches!(
+            h_tag,
+            "sha1"
+                | "md5"
+                | "sha256"
+                | "sha384"
+                | "sha512"
+                | "sha3-256"
+                | "sha3-384"
+                | "sha3-512"
+                | "blake2b"
+                | "blake2s"
+                | "blake3"
+        )
+        && hex.len() >= 16
+        && is_lower_hex_nonempty(hex)
+    {
+        return DigestBytes::parse_tagged(s, hash_alg).is_some();
+    }
+
+    true
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForeignHashScope {
+    /// Standard suite-locked validation: foreign hash tags are rejected.
+    Forbidden,
+    /// Top-level `body` object of `provenance.r5e.io/v2/Checkpoint`: only its
+    /// direct `crossSuiteCitations` property enters the citation array scope.
+    CheckpointBodyRoot,
+    /// Direct `Checkpoint.body.crossSuiteCitations` array: its items enter the
+    /// citation object scope.
+    CheckpointCitationsArray,
+    /// Direct `Checkpoint.body.crossSuiteCitations[*]` object: only its direct
+    /// `chain`, `root`, and `seal` scalar fields permit foreign hash tags per A12 §5.1.
+    CheckpointCitationItem,
+    /// Direct `chain`/`root`/`seal` scalar field inside `Checkpoint.body.crossSuiteCitations[*]`.
+    CheckpointCitationField,
+}
 
 const ALLOWED_SCHEMA_KEYS: [&str; 24] = [
     "type",
@@ -148,34 +296,34 @@ impl RefSpec {
         })
     }
 
-    fn matches_direct(&self, s: &str) -> bool {
+    fn matches_direct(&self, s: &str, hash_alg: HashAlg) -> bool {
         match &self.target {
-            RefTarget::Bytes => is_bytes_ref(s),
-            RefTarget::Evidence => is_evidence_ref(s),
-            RefTarget::Event => is_event_ref(s),
-            RefTarget::AnyOf(alts) => alts.iter().any(|alt| alt.matches_direct(s)),
+            RefTarget::Bytes => is_bytes_ref_for(s, hash_alg),
+            RefTarget::Evidence => is_evidence_ref_for(s, hash_alg),
+            RefTarget::Event => is_event_ref_for(s, hash_alg),
+            RefTarget::AnyOf(alts) => alts.iter().any(|alt| alt.matches_direct(s, hash_alg)),
         }
     }
 
-    fn matches(&self, s: &str) -> bool {
+    fn matches(&self, s: &str, hash_alg: HashAlg) -> bool {
         if let Some(rest) = s.strip_prefix("chain:") {
             let Some((chain_name, inner_ref)) = rest.split_once('/') else {
                 return false;
             };
-            if !is_evidence_ref(chain_name) {
+            if !is_evidence_ref_for(chain_name, hash_alg) {
                 return false;
             }
             if self.cross_chain {
-                return self.matches_direct(inner_ref);
+                return self.matches_direct(inner_ref, hash_alg);
             }
             if let RefTarget::AnyOf(alts) = &self.target {
                 return alts
                     .iter()
-                    .any(|alt| alt.cross_chain && alt.matches_direct(inner_ref));
+                    .any(|alt| alt.cross_chain && alt.matches_direct(inner_ref, hash_alg));
             }
             false
         } else {
-            self.matches_direct(s)
+            self.matches_direct(s, hash_alg)
         }
     }
 }
@@ -196,7 +344,7 @@ pub struct RequiresRule {
 pub struct DefNode {
     pub types: Vec<DefType>,
     pub enum_values: Option<Vec<Value>>,
-    pub pattern: Option<(CompiledBytePattern, bool)>,
+    pub pattern: Option<(CompiledBytePattern, PatternHint)>,
     pub minimum: Option<i64>,
     pub maximum: Option<i64>,
     pub items: Option<Box<DefNode>>,
@@ -301,8 +449,8 @@ fn parse_def_node(v: &Value, is_object_property: bool) -> Option<DefNode> {
         None => None,
         Some(Value::String(pat_str)) => {
             let compiled = CompiledBytePattern::compile(pat_str)?;
-            let is_ts = pat_str == TIMESTAMP_PATTERN;
-            Some((compiled, is_ts))
+            let hint = classify_pattern(pat_str);
+            Some((compiled, hint))
         }
         Some(_) => return None,
     };
@@ -616,18 +764,30 @@ impl ParsedDefinition {
     }
 
     pub fn validate_body(&self, body: &Value, signers: &[String]) -> bool {
-        validate_value(&self.schema, body, signers)
+        self.validate_body_for_suite(body, signers, Suite::Cnsa2V1)
+    }
+
+    pub fn validate_body_for_suite(&self, body: &Value, signers: &[String], suite: Suite) -> bool {
+        let initial_scope = if self.kind == "provenance.r5e.io/v2/Checkpoint" {
+            ForeignHashScope::CheckpointBodyRoot
+        } else {
+            ForeignHashScope::Forbidden
+        };
+        validate_value(&self.schema, body, signers, suite, initial_scope)
     }
 }
 
-fn parse_valid_key_bytes_obj(obj: &serde_json::Map<String, Value>) -> Option<(&str, Vec<u8>)> {
+fn parse_valid_key_bytes_obj(
+    obj: &serde_json::Map<String, Value>,
+    suite: Suite,
+) -> Option<(&str, Vec<u8>)> {
     let alg = obj.get("algorithm")?.as_str()?;
-    if !is_registered_algorithm(alg) {
+    if !is_registered_algorithm_for_suite(alg, suite) {
         return None;
     }
     let b64 = obj.get("bytes")?.as_str()?;
     let raw = decode_strict_base64(b64)?;
-    if !is_key_admissible(alg, &raw) {
+    if !is_key_admissible_for_suite(alg, &raw, suite) {
         return None;
     }
     Some((alg, raw))
@@ -699,7 +859,15 @@ fn array_items_unique(arr: &[Value]) -> bool {
     true
 }
 
-fn validate_value(node: &DefNode, value: &Value, signers: &[String]) -> bool {
+fn validate_value(
+    node: &DefNode,
+    value: &Value,
+    signers: &[String],
+    suite: Suite,
+    foreign_scope: ForeignHashScope,
+) -> bool {
+    let hash_alg = suite.hash_alg();
+    let allow_foreign_hash = foreign_scope == ForeignHashScope::CheckpointCitationField;
     if !matches_def_types(&node.types, value) {
         return false;
     }
@@ -718,20 +886,73 @@ fn validate_value(node: &DefNode, value: &Value, signers: &[String]) -> bool {
                 return false;
             }
             if let Some(ref_spec) = &node.ref_spec {
-                if node.types.contains(&DefType::Ref) && !ref_spec.matches(s) {
+                if node.types.contains(&DefType::Ref) && !ref_spec.matches(s, hash_alg) {
                     return false;
                 }
             } else if node.is_exclusively_type(DefType::Ref)
-                && !(is_bytes_ref(s) || is_evidence_ref(s) || is_event_ref(s))
+                && !(is_bytes_ref_for(s, hash_alg)
+                    || is_evidence_ref_for(s, hash_alg)
+                    || is_event_ref_for(s, hash_alg))
             {
                 return false;
             }
-            if let Some((compiled, is_ts)) = &node.pattern {
+            if let Some((compiled, hint)) = &node.pattern {
                 if !compiled.is_match(s) {
                     return false;
                 }
-                if *is_ts && parse_rfc3339_instant(s, Some(9), false).is_none() {
-                    return false;
+                match hint {
+                    PatternHint::Plain => {
+                        if !allow_foreign_hash && !custom_pattern_value_matches_suite(s, suite) {
+                            return false;
+                        }
+                    }
+                    PatternHint::Timestamp => {
+                        if parse_rfc3339_instant(s, Some(9), false).is_none() {
+                            return false;
+                        }
+                    }
+                    PatternHint::HashNeutralBytesRef if !allow_foreign_hash => {
+                        if !is_bytes_ref_for(s, hash_alg) {
+                            return false;
+                        }
+                    }
+                    PatternHint::HashNeutralEvidenceRef if !allow_foreign_hash => {
+                        if !is_evidence_ref_for(s, hash_alg) {
+                            return false;
+                        }
+                    }
+                    PatternHint::HashNeutralEventRef if !allow_foreign_hash => {
+                        if !is_event_ref_for(s, hash_alg) {
+                            return false;
+                        }
+                    }
+                    PatternHint::HashNeutralExactRef if !allow_foreign_hash => {
+                        if !(is_bytes_ref_for(s, hash_alg)
+                            || is_evidence_ref_for(s, hash_alg)
+                            || is_event_ref_for(s, hash_alg))
+                        {
+                            return false;
+                        }
+                    }
+                    PatternHint::HashNeutralKeyId if !allow_foreign_hash => {
+                        if !is_keyid_for_suite(s, suite) {
+                            return false;
+                        }
+                    }
+                    PatternHint::HashNeutralDigest if !allow_foreign_hash => {
+                        if DigestBytes::parse_tagged(s, hash_alg).is_none() {
+                            return false;
+                        }
+                    }
+                    PatternHint::HashNeutralDefinitionRef if !allow_foreign_hash => {
+                        let Some((bref, _)) = s.split_once('#') else {
+                            return false;
+                        };
+                        if !is_bytes_ref_for(bref, hash_alg) {
+                            return false;
+                        }
+                    }
+                    _ => {}
                 }
             }
             if let Some(pos) = node.matches_signer
@@ -756,9 +977,15 @@ fn validate_value(node: &DefNode, value: &Value, signers: &[String]) -> bool {
             }
         }
         Value::Array(arr) => {
+            let item_scope = match foreign_scope {
+                ForeignHashScope::CheckpointCitationsArray => {
+                    ForeignHashScope::CheckpointCitationItem
+                }
+                _ => ForeignHashScope::Forbidden,
+            };
             if let Some(items_node) = &node.items {
                 for item in arr {
-                    if !validate_value(items_node, item, signers) {
+                    if !validate_value(items_node, item, signers, suite, item_scope) {
                         return false;
                     }
                 }
@@ -793,15 +1020,33 @@ fn validate_value(node: &DefNode, value: &Value, signers: &[String]) -> bool {
                 }
             }
             for (k, prop_node) in &node.properties {
-                if let Some(v) = obj.get(k)
-                    && !validate_value(prop_node, v, signers)
-                {
-                    return false;
+                if let Some(v) = obj.get(k) {
+                    let child_scope = match foreign_scope {
+                        ForeignHashScope::CheckpointBodyRoot if k == "crossSuiteCitations" => {
+                            ForeignHashScope::CheckpointCitationsArray
+                        }
+                        ForeignHashScope::CheckpointCitationItem
+                            if matches!(k.as_str(), "chain" | "root" | "seal") =>
+                        {
+                            ForeignHashScope::CheckpointCitationField
+                        }
+                        _ => ForeignHashScope::Forbidden,
+                    };
+                    if !validate_value(prop_node, v, signers, suite, child_scope) {
+                        return false;
+                    }
                 }
             }
             if let Some(values_node) = &node.values {
                 for (k, v) in obj {
-                    if !node.properties.contains_key(k) && !validate_value(values_node, v, signers)
+                    if !node.properties.contains_key(k)
+                        && !validate_value(
+                            values_node,
+                            v,
+                            signers,
+                            suite,
+                            ForeignHashScope::Forbidden,
+                        )
                     {
                         return false;
                     }
@@ -868,7 +1113,7 @@ fn validate_value(node: &DefNode, value: &Value, signers: &[String]) -> bool {
                     }
                 }
             }
-            if node.key_bytes && parse_valid_key_bytes_obj(obj).is_none() {
+            if node.key_bytes && parse_valid_key_bytes_obj(obj, suite).is_none() {
                 return false;
             }
             for (prop_name, prop_node) in &node.properties {
@@ -881,10 +1126,10 @@ fn validate_value(node: &DefNode, value: &Value, signers: &[String]) -> bool {
                     let Some(key_obj) = obj.get(key_field).and_then(Value::as_object) else {
                         return false;
                     };
-                    let Some((alg, raw_pk)) = parse_valid_key_bytes_obj(key_obj) else {
+                    let Some((alg, raw_pk)) = parse_valid_key_bytes_obj(key_obj, suite) else {
                         return false;
                     };
-                    let Some(expected_kid) = compute_keyid(alg, &raw_pk) else {
+                    let Some(expected_kid) = compute_keyid_for_suite(alg, &raw_pk, suite) else {
                         return false;
                     };
                     if actual_kid != expected_kid {

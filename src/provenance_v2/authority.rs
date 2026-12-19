@@ -1,7 +1,8 @@
 #![allow(clippy::too_many_arguments)]
 
-use super::canonical::{UtcInstant, parse_rfc3339_instant};
-use super::{Finding, OpenedRecord};
+use super::canonical::{UtcInstant, parse_keyid, parse_rfc3339_instant};
+use super::suite::Suite;
+use super::{DefAuthStatus, Finding, OpenedRecord};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +35,178 @@ pub fn is_exempt_from_a5_authority(kind_path: Option<&str>) -> bool {
 
 const MAX_CHAIN_LINKS: usize = 16;
 const MAX_SUCCESSION_STEPS: usize = 16;
+
+/// Authenticated root-set revision `R_i` (`A12` §4.1.3):
+/// `R_i = (state_ref, roots, threshold, admitted_at, superseded_by)`.
+/// `admitted_at: None` represents `-∞` (direct `--trusted-root` pin without a carried start stream).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RootRevision {
+    pub(crate) state_ref: Option<String>,
+    pub(crate) roots: BTreeSet<String>,
+    pub(crate) threshold: usize,
+    pub(crate) admitted_at: Option<UtcInstant>,
+    pub(crate) superseded_by: Option<(String, UtcInstant)>,
+}
+
+/// Root authority configuration passed into `authority.rs`:
+/// - `Revisions` (`A12` `r5e.suite/cnsa2-v1`): uniform root quorum over authenticated root-set revisions `R_i`.
+/// - `LegacyTenures` (opt-in pre-A12 `v2-sha256` only): per-key root tenures.
+#[derive(Debug, Clone)]
+pub(crate) enum RootAuthority {
+    Revisions(Vec<RootRevision>),
+    LegacyTenures(Vec<RootTenure>),
+}
+
+#[derive(Debug, Clone)]
+enum RootActMatch {
+    /// Step (a)/(b): issuer not in union of roots, OR stray non-member co-signer / disjoint revisions.
+    /// Carries the exact `about` keyid per A12 §4.1.3.
+    NoStanding(String),
+    /// Step (c): all matching member revisions have `admitted_at > at`.
+    PredatesAdmission,
+    /// Step (d): admitted member revisions exist, but `!all_sigs_ok` or `len(signers) < threshold`.
+    QuorumNotMet,
+    /// Step (e): at least one matching quorum revision has `superseded_by == None`.
+    Open,
+    /// Step (f): every matching quorum revision is superseded/closed; latest ended at `(end_ref, end_time)`.
+    Closed {
+        end_ref: String,
+        end_time: UtcInstant,
+    },
+}
+
+impl RootAuthority {
+    pub(crate) fn empty_for_suite(suite: Suite) -> Self {
+        if suite.is_cnsa2_v1() {
+            Self::Revisions(Vec::new())
+        } else {
+            Self::LegacyTenures(Vec::new())
+        }
+    }
+
+    fn suite(&self) -> Suite {
+        match self {
+            Self::Revisions(_) => Suite::Cnsa2V1,
+            Self::LegacyTenures(_) => Suite::LegacyV2Sha256,
+        }
+    }
+
+    fn is_cnsa2(&self) -> bool {
+        matches!(self, Self::Revisions(_))
+    }
+
+    fn has_any_root(&self, key: &str) -> bool {
+        match self {
+            Self::Revisions(revs) => revs.iter().any(|r| r.roots.contains(key)),
+            Self::LegacyTenures(tenures) => has_any_root_tenure(tenures, key),
+        }
+    }
+
+    /// Evaluates a root-signed act (`L0` parentless `Endorsement` or direct root-signed `Revocation`)
+    /// against either `A12` §4.1.3 authenticated root-set revisions (`Revisions`, steps (a)–(f))
+    /// or legacy per-key tenures (`LegacyTenures`).
+    fn evaluate_root_act(
+        &self,
+        signers: &[String],
+        all_sigs_ok: bool,
+        at: &UtcInstant,
+    ) -> RootActMatch {
+        let Some(issuer) = signers.first().map(String::as_str) else {
+            return RootActMatch::NoStanding(String::new());
+        };
+        match self {
+            Self::LegacyTenures(tenures) => match evaluate_root_tenure(tenures, issuer, at) {
+                RootTenureMatch::NoTenure => RootActMatch::NoStanding(issuer.to_string()),
+                RootTenureMatch::PredatesAdmission => RootActMatch::PredatesAdmission,
+                RootTenureMatch::Open => RootActMatch::Open,
+                RootTenureMatch::Closed { end_ref, end_time } => {
+                    RootActMatch::Closed { end_ref, end_time }
+                }
+            },
+            Self::Revisions(revs) => {
+                // Step (a): `signers[0]` not in `union(R_i.roots)` -> `no_standing`, `about: signers[0]`.
+                if !self.has_any_root(issuer) {
+                    return RootActMatch::NoStanding(issuer.to_string());
+                }
+
+                // Step (b): `member_revs = [R_i where set(signers) <= R_i.roots]`.
+                let member_revs: Vec<&RootRevision> = revs
+                    .iter()
+                    .filter(|r| signers.iter().all(|s| r.roots.contains(s)))
+                    .collect();
+                if member_revs.is_empty() {
+                    let stray_outside_union = signers
+                        .iter()
+                        .filter(|s| !self.has_any_root(s))
+                        .min_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                    let about = if let Some(k) = stray_outside_union {
+                        k.clone()
+                    } else {
+                        signers[1..]
+                            .iter()
+                            .min_by(|a, b| a.as_bytes().cmp(b.as_bytes()))
+                            .cloned()
+                            .unwrap_or_else(|| issuer.to_string())
+                    };
+                    return RootActMatch::NoStanding(about);
+                }
+
+                // Step (c): `admitted_revs = [R_i in member_revs where at >= R_i.admitted_at]`.
+                let admitted_revs: Vec<&RootRevision> = member_revs
+                    .into_iter()
+                    .filter(|r| r.admitted_at.as_ref().is_none_or(|adm| at >= adm))
+                    .collect();
+                if admitted_revs.is_empty() {
+                    return RootActMatch::PredatesAdmission;
+                }
+
+                // Step (d): `quorum_revs = [R_i in admitted_revs where all_sigs_ok && distinct >= R_i.threshold]`.
+                if !all_sigs_ok {
+                    return RootActMatch::QuorumNotMet;
+                }
+                let distinct_count = signers
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<BTreeSet<_>>()
+                    .len();
+                let mut latest_closed: Option<(&Option<UtcInstant>, &(String, UtcInstant))> = None;
+                let mut any_quorum = false;
+
+                for r in admitted_revs {
+                    if distinct_count < r.threshold {
+                        continue;
+                    }
+                    any_quorum = true;
+                    // Step (e): any matching quorum revision with `superseded_by == None` -> `Open`.
+                    match &r.superseded_by {
+                        None => return RootActMatch::Open,
+                        Some(end_pair) => {
+                            if latest_closed
+                                .as_ref()
+                                .is_none_or(|(best_adm, _)| &r.admitted_at >= *best_adm)
+                            {
+                                latest_closed = Some((&r.admitted_at, end_pair));
+                            }
+                        }
+                    }
+                }
+
+                if !any_quorum {
+                    return RootActMatch::QuorumNotMet;
+                }
+
+                // Step (f): latest superseded quorum revision.
+                let Some((_, (end_ref, end_time))) = latest_closed else {
+                    return RootActMatch::QuorumNotMet;
+                };
+                RootActMatch::Closed {
+                    end_ref: end_ref.clone(),
+                    end_time: end_time.clone(),
+                }
+            }
+        }
+    }
+}
 
 /// One period of office `(key, admitted_at, ended_by)` for a deployment root (`A6` Slice 2 §4.2).
 /// `admitted_at: None` represents `-∞` (direct `--trusted-root` pin without a carried start stream).
@@ -104,6 +277,7 @@ struct LinkNode {
     rec_ref: String,
     is_badge: bool,
     issuer: String,
+    signers: Vec<String>,
     captured_at: UtcInstant,
     subject: String,
     kinds: BTreeSet<String>,
@@ -127,7 +301,7 @@ struct SuccessionEdge {
 #[derive(Debug, Clone)]
 struct RevocationRecord {
     rec_ref: String,
-    issuer: String,
+    signers: Vec<String>,
     captured_at: UtcInstant,
     target: String,
 }
@@ -222,11 +396,13 @@ impl SuccessionIndex {
                 };
                 path_edges.push(edge.clone());
                 if edge.successor == *start_key {
-                    let min_time = &path_edges
+                    let Some(min_edge) = path_edges
                         .iter()
                         .min_by(|a, b| a.captured_at.cmp(&b.captured_at))
-                        .unwrap()
-                        .captured_at;
+                    else {
+                        break;
+                    };
+                    let min_time = &min_edge.captured_at;
                     let earliest_edges: Vec<SuccessionEdge> = path_edges
                         .iter()
                         .filter(|e| &e.captured_at == min_time)
@@ -247,7 +423,10 @@ impl SuccessionIndex {
                     break;
                 }
                 path_keys.push(edge.successor.clone());
-                curr = path_keys.last().unwrap().as_str();
+                let Some(next_curr) = path_keys.last() else {
+                    break;
+                };
+                curr = next_curr.as_str();
             }
         }
 
@@ -361,7 +540,13 @@ fn parse_optional_string_array(body: &Value, field: &str) -> Option<Option<Vec<S
     Some(Some(out))
 }
 
-fn parse_link_node(rec: &OpenedRecord) -> Option<LinkNode> {
+fn is_non_root_keyid_for_suite(kid: &str, suite: Suite) -> bool {
+    parse_keyid(kid).is_some_and(|(alg, tag, _)| {
+        tag == suite.hash_alg().tag() && suite.is_non_root_algorithm(alg)
+    })
+}
+
+fn parse_link_node(rec: &OpenedRecord, suite: Suite) -> Option<LinkNode> {
     let kind_path = rec.kind_path()?;
     let is_badge = match kind_path.as_str() {
         KIND_ENDORSEMENT => false,
@@ -373,6 +558,9 @@ fn parse_link_node(rec: &OpenedRecord) -> Option<LinkNode> {
     let body = rec.payload.get("body")?.as_object()?;
 
     let subject = body.get("subject")?.as_str()?.to_string();
+    if suite.is_cnsa2_v1() && !is_non_root_keyid_for_suite(&subject, suite) {
+        return None;
+    }
     let kinds_arr = body.get("kinds")?.as_array()?;
     if kinds_arr.is_empty() {
         return None;
@@ -406,6 +594,14 @@ fn parse_link_node(rec: &OpenedRecord) -> Option<LinkNode> {
         Some(v) => Some(v.as_str()?.to_string()),
     };
 
+    if suite.is_cnsa2_v1()
+        && parent.is_some()
+        && ((!is_badge && rec.signers.len() != 1)
+            || !is_non_root_keyid_for_suite(&rec.signers[0], suite))
+    {
+        return None;
+    }
+
     let stream_prefixes = parse_optional_string_array(&rec.payload["body"], "streamPrefixes")?;
     let actor_prefixes = parse_optional_string_array(&rec.payload["body"], "actorPrefixes")?;
     let acts_for = match body.get("actsFor") {
@@ -417,6 +613,7 @@ fn parse_link_node(rec: &OpenedRecord) -> Option<LinkNode> {
         rec_ref: rec.rec_ref.clone(),
         is_badge,
         issuer: rec.signers[0].clone(),
+        signers: rec.signers.clone(),
         captured_at,
         subject,
         kinds,
@@ -589,7 +786,8 @@ fn might_yet_be_valid_grant(
     !(rec.all_sigs_ok && body_result_by_idx[idx] == "ok")
 }
 
-/// Walks upward from `bottom_link` through `valid_links` enforcing §4.1–§4.7 and `A6` Slice 2 §4.1–§4.3.
+/// Walks upward from `bottom_link` through `valid_links` enforcing §4.1–§4.7, `A6` Slice 2 §4.1–§4.3,
+/// and `A12` §4.1.3 uniform root-quorum revisions.
 fn walk_lineage<'a>(
     bottom_link: &'a LinkNode,
     valid_links: &'a BTreeMap<String, LinkNode>,
@@ -597,7 +795,7 @@ fn walk_lineage<'a>(
     opened_by_ref: &BTreeMap<String, usize>,
     any_sig_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
-    tenures: &[RootTenure],
+    root_auth: &RootAuthority,
     succ: &SuccessionIndex,
     covered_ordinary: Option<(&OpenedRecord, &UtcInstant)>,
 ) -> LineageWalk<'a> {
@@ -615,18 +813,22 @@ fn walk_lineage<'a>(
     seen_refs.insert(bottom_link.rec_ref.as_str());
 
     loop {
-        let curr = *rev_links.last().unwrap();
+        let Some(&curr) = rev_links.last() else {
+            return LineageWalk::Invalid;
+        };
         match &curr.parent {
             None => {
                 if curr.is_badge {
                     return LineageWalk::Invalid;
                 }
-                match evaluate_root_tenure(tenures, &curr.issuer, &curr.captured_at) {
-                    RootTenureMatch::Open | RootTenureMatch::Closed { .. } => {
+                match root_auth.evaluate_root_act(&curr.signers, true, &curr.captured_at) {
+                    RootActMatch::Open | RootActMatch::Closed { .. } => {
                         rev_links.reverse();
                         return LineageWalk::FullCandidate(rev_links);
                     }
-                    RootTenureMatch::NoTenure | RootTenureMatch::PredatesAdmission => {
+                    RootActMatch::NoStanding(_)
+                    | RootActMatch::PredatesAdmission
+                    | RootActMatch::QuorumNotMet => {
                         return LineageWalk::Invalid;
                     }
                 }
@@ -749,19 +951,35 @@ fn inspect_target_lineage<'a>(
 fn target_reaches_deployment_root(
     target: &LinkNode,
     ancestors: &[&LinkNode],
-    tenures: &[RootTenure],
+    root_auth: &RootAuthority,
 ) -> bool {
     let top = ancestors.last().copied().unwrap_or(target);
-    top.parent.is_none() && !top.is_badge && has_any_root_tenure(tenures, &top.issuer)
+    if top.parent.is_some() || top.is_badge {
+        return false;
+    }
+    match root_auth {
+        RootAuthority::Revisions(_) => matches!(
+            root_auth.evaluate_root_act(&top.signers, true, &top.captured_at),
+            RootActMatch::Open | RootActMatch::Closed { .. }
+        ),
+        RootAuthority::LegacyTenures(tenures) => has_any_root_tenure(tenures, &top.issuer),
+    }
 }
 
 fn non_root_revocation_role(
-    rev_issuer: &str,
+    rev_signers: &[String],
     rev_time: &UtcInstant,
     target: &LinkNode,
     ancestors: &[&LinkNode],
     succ: &SuccessionIndex,
+    suite: Suite,
 ) -> Option<EndingSignerKind> {
+    if suite.is_cnsa2_v1()
+        && (rev_signers.len() != 1 || !is_non_root_keyid_for_suite(&rev_signers[0], suite))
+    {
+        return None;
+    }
+    let rev_issuer = rev_signers.first()?.as_str();
     if std::iter::once(target)
         .chain(ancestors.iter().copied())
         .any(|lnk| lnk.parent.is_some() && succ.stands_in_for(rev_issuer, &lnk.issuer, rev_time))
@@ -788,34 +1006,44 @@ fn non_root_satisfies_handover_rule(
         .is_some_and(|seals| seals.iter().any(|s| s < e_handover))
 }
 
-/// Checks whether a `Revocation` (`rev_issuer`, `rev_time`, `rev_ref`) is an entitled active
-/// revocation on `target` (`A5` §6 + `A6` Slice 2 §4.3.2). When `shown_times_by_ref` is `None`,
-/// evaluates whether the revocation activates without needing any seal.
+/// Checks whether a `Revocation` (`rev_signers`, `rev_time`, `rev_ref`) is an entitled active
+/// revocation on `target` (`A5` §6 + `A6` Slice 2 §4.3.2 + `A12` §4.2 R1). When `shown_times_by_ref`
+/// is `None`, evaluates whether the revocation activates without needing any seal.
 fn check_active_revocation_role(
-    rev_issuer: &str,
+    rev_signers: &[String],
+    rev_all_sigs_ok: bool,
     rev_time: &UtcInstant,
     rev_ref: &str,
     target: &LinkNode,
     ancestors: &[&LinkNode],
-    tenures: &[RootTenure],
+    root_auth: &RootAuthority,
     succ: &SuccessionIndex,
     shown_times_by_ref: Option<&BTreeMap<String, Vec<UtcInstant>>>,
 ) -> Option<EndingSignerKind> {
+    let suite = root_auth.suite();
+    let rev_issuer = rev_signers.first()?.as_str();
+    let single_non_root_allowed = !suite.is_cnsa2_v1()
+        || (rev_signers.len() == 1 && is_non_root_keyid_for_suite(rev_issuer, suite));
+
     // 1. Non-root `FromAbove` (issuer of a child link with `parent.is_some()`, or stand-in).
-    let non_root_above = std::iter::once(target)
-        .chain(ancestors.iter().copied())
-        .any(|lnk| lnk.parent.is_some() && succ.stands_in_for(rev_issuer, &lnk.issuer, rev_time));
-    if non_root_above
-        && non_root_satisfies_handover_rule(rev_issuer, rev_ref, succ, shown_times_by_ref)
-    {
-        return Some(EndingSignerKind::FromAbove);
+    if single_non_root_allowed {
+        let non_root_above = std::iter::once(target)
+            .chain(ancestors.iter().copied())
+            .any(|lnk| {
+                lnk.parent.is_some() && succ.stands_in_for(rev_issuer, &lnk.issuer, rev_time)
+            });
+        if non_root_above
+            && non_root_satisfies_handover_rule(rev_issuer, rev_ref, succ, shown_times_by_ref)
+        {
+            return Some(EndingSignerKind::FromAbove);
+        }
     }
 
-    // 2. Root `FromAbove` (`A6` Slice 2 §4.3.2): carried links reach a deployment-root `L0`.
-    if target_reaches_deployment_root(target, ancestors, tenures) {
-        match evaluate_root_tenure(tenures, rev_issuer, rev_time) {
-            RootTenureMatch::Open => return Some(EndingSignerKind::FromAbove),
-            RootTenureMatch::Closed { end_time, .. } => {
+    // 2. Root `FromAbove` (`A6` Slice 2 §4.3.2 + `A12` R1): carried links reach a deployment-root `L0`.
+    if target_reaches_deployment_root(target, ancestors, root_auth) {
+        match root_auth.evaluate_root_act(rev_signers, rev_all_sigs_ok, rev_time) {
+            RootActMatch::Open => return Some(EndingSignerKind::FromAbove),
+            RootActMatch::Closed { end_time, .. } => {
                 if shown_times_by_ref
                     .and_then(|m| m.get(rev_ref))
                     .is_some_and(|seals| seals.iter().any(|s| s < &end_time))
@@ -823,12 +1051,15 @@ fn check_active_revocation_role(
                     return Some(EndingSignerKind::FromAbove);
                 }
             }
-            RootTenureMatch::NoTenure | RootTenureMatch::PredatesAdmission => {}
+            RootActMatch::NoStanding(_)
+            | RootActMatch::PredatesAdmission
+            | RootActMatch::QuorumNotMet => {}
         }
     }
 
     // 3. Non-root `SelfKey` (`target.subject` or stand-in).
-    if succ.stands_in_for(rev_issuer, &target.subject, rev_time)
+    if single_non_root_allowed
+        && succ.stands_in_for(rev_issuer, &target.subject, rev_time)
         && non_root_satisfies_handover_rule(rev_issuer, rev_ref, succ, shown_times_by_ref)
     {
         return Some(EndingSignerKind::SelfKey);
@@ -890,10 +1121,11 @@ enum ChainEndingVerdict {
     Applies(String),
 }
 
-fn step_info_for_link<'a>(link: &'a LinkNode, tenures: &[RootTenure]) -> StepInfo<'a> {
+fn step_info_for_link<'a>(link: &'a LinkNode, root_auth: &RootAuthority) -> StepInfo<'a> {
     if link.parent.is_none() {
-        let root_ending = match evaluate_root_tenure(tenures, &link.issuer, &link.captured_at) {
-            RootTenureMatch::Closed { end_ref, end_time } => Some(ApplicableEnding {
+        let root_ending = match root_auth.evaluate_root_act(&link.signers, true, &link.captured_at)
+        {
+            RootActMatch::Closed { end_ref, end_time } => Some(ApplicableEnding {
                 rec_ref: end_ref,
                 captured_at: end_time,
                 signer_kind: EndingSignerKind::FromAbove,
@@ -920,19 +1152,19 @@ fn step_info_for_link<'a>(link: &'a LinkNode, tenures: &[RootTenure]) -> StepInf
 
 /// Evaluates all touching endings across steps `[links_before_final..., final_step]`:
 /// - `Revocation` on `Lk` (`0 <= k < links_before_final.len()`) compared with subsequent steps;
-/// - `RootsChanged` ending (`T_latest.ended_by`) on any root step (`L0`);
+/// - `RootsChanged` ending (`R_latest.superseded_by` / `T_latest.ended_by`) on any root step (`L0`);
 /// - `Succession` endings on any non-root step (`A6` Slice 2 §4.1).
 fn evaluate_steps_against_endings(
     links_before_final: &[&LinkNode],
     final_step: &StepInfo<'_>,
     entitled_revocations_by_target: &BTreeMap<String, Vec<ApplicableEnding>>,
-    tenures: &[RootTenure],
+    root_auth: &RootAuthority,
     succ: &SuccessionIndex,
     shown_times_by_ref: &BTreeMap<String, Vec<UtcInstant>>,
 ) -> ChainEndingVerdict {
     let mut steps: Vec<StepInfo<'_>> = Vec::with_capacity(links_before_final.len() + 1);
     for l in links_before_final {
-        steps.push(step_info_for_link(l, tenures));
+        steps.push(step_info_for_link(l, root_auth));
     }
     steps.push(final_step.clone());
 
@@ -1011,10 +1243,13 @@ fn seal_has_unconditional_standing(
     any_sig_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
     entitled_revocations_by_target: &BTreeMap<String, Vec<ApplicableEnding>>,
-    tenures: &[RootTenure],
+    root_auth: &RootAuthority,
     succ: &SuccessionIndex,
 ) -> bool {
     let seal_issuer = seal_rec.signers[0].as_str();
+    if root_auth.is_cnsa2() && !is_non_root_keyid_for_suite(seal_issuer, Suite::Cnsa2V1) {
+        return false;
+    }
     if !succ.succession_endings_for_key(seal_issuer).is_empty() {
         return false;
     }
@@ -1050,7 +1285,7 @@ fn seal_has_unconditional_standing(
             opened_by_ref,
             any_sig_failed_by_idx,
             body_result_by_idx,
-            tenures,
+            root_auth,
             succ,
             Some((seal_rec, seal_time)),
         ) else {
@@ -1061,12 +1296,14 @@ fn seal_has_unconditional_standing(
             continue;
         }
 
-        match evaluate_root_tenure(tenures, &chain[0].issuer, &chain[0].captured_at) {
-            RootTenureMatch::Open => return true,
-            RootTenureMatch::Closed { .. } => {
+        match root_auth.evaluate_root_act(&chain[0].signers, true, &chain[0].captured_at) {
+            RootActMatch::Open => return true,
+            RootActMatch::Closed { .. } => {
                 found_closed_c1 = true;
             }
-            RootTenureMatch::NoTenure | RootTenureMatch::PredatesAdmission => {}
+            RootActMatch::NoStanding(_)
+            | RootActMatch::PredatesAdmission
+            | RootActMatch::QuorumNotMet => {}
         }
     }
 
@@ -1074,7 +1311,7 @@ fn seal_has_unconditional_standing(
         return false;
     }
 
-    // Check for `C2` covering `seal_rec.body.stream` for some window under an open root tenure (§4.4).
+    // Check for `C2` covering `seal_rec.body.stream` for some window under an open root revision/tenure (§4.4).
     for link in valid_links.values() {
         let subj_matches = if link.is_badge {
             link.subject == seal_issuer
@@ -1091,7 +1328,7 @@ fn seal_has_unconditional_standing(
             opened_by_ref,
             any_sig_failed_by_idx,
             body_result_by_idx,
-            tenures,
+            root_auth,
             succ,
             None,
         ) else {
@@ -1099,8 +1336,8 @@ fn seal_has_unconditional_standing(
         };
 
         if !matches!(
-            evaluate_root_tenure(tenures, &c2[0].issuer, &c2[0].captured_at),
-            RootTenureMatch::Open
+            root_auth.evaluate_root_act(&c2[0].signers, true, &c2[0].captured_at),
+            RootActMatch::Open
         ) {
             continue;
         }
@@ -1115,15 +1352,15 @@ fn seal_has_unconditional_standing(
 
 /// §5 Row 5 check (`A6` Slice 2 §4.1): returns true if NO valid link names `issuer` (or a key
 /// `issuer` stands in for at `rec_time`, for `Endorsement` links) as its subject, AND `issuer`
-/// holds no root tenure.
+/// holds no root standing.
 fn has_no_standing(
     issuer: &str,
     rec_time: Option<&UtcInstant>,
     valid_links: &BTreeMap<String, LinkNode>,
-    tenures: &[RootTenure],
+    root_auth: &RootAuthority,
     succ: &SuccessionIndex,
 ) -> bool {
-    if has_any_root_tenure(tenures, issuer) {
+    if root_auth.has_any_root(issuer) {
         return false;
     }
     for link in valid_links.values() {
@@ -1143,6 +1380,8 @@ fn has_no_standing(
 fn collect_authority_records(
     opened_records: &[OpenedRecord],
     body_result_by_idx: &[String],
+    def_auth_by_idx: &[DefAuthStatus],
+    suite: Suite,
 ) -> (
     BTreeMap<String, LinkNode>,
     SuccessionIndex,
@@ -1153,12 +1392,15 @@ fn collect_authority_records(
     let mut auth_revocations: Vec<RevocationRecord> = Vec::new();
 
     for (idx, rec) in opened_records.iter().enumerate() {
-        if !rec.all_sigs_ok || body_result_by_idx[idx] != "ok" {
+        if !rec.all_sigs_ok
+            || body_result_by_idx[idx] != "ok"
+            || def_auth_by_idx[idx] != DefAuthStatus::Authenticated
+        {
             continue;
         }
         match rec.kind_path().as_deref() {
             Some(KIND_ENDORSEMENT | KIND_BADGE) => {
-                if let Some(node) = parse_link_node(rec)
+                if let Some(node) = parse_link_node(rec, suite)
                     && node.issuer != node.subject
                 {
                     valid_links.insert(rec.rec_ref.clone(), node);
@@ -1196,7 +1438,7 @@ fn collect_authority_records(
                 {
                     auth_revocations.push(RevocationRecord {
                         rec_ref: rec.rec_ref.clone(),
-                        issuer: rec.signers[0].clone(),
+                        signers: rec.signers.clone(),
                         captured_at,
                         target: target.to_string(),
                     });
@@ -1228,8 +1470,9 @@ fn solve_revocations_and_seals<'a>(
     opened_by_ref: &BTreeMap<String, usize>,
     any_sig_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
+    def_auth_by_idx: &[DefAuthStatus],
     seal_covered_records: &BTreeMap<String, BTreeSet<String>>,
-    tenures: &[RootTenure],
+    root_auth: &RootAuthority,
 ) -> RevocationsAndSeals<'a> {
     let mut target_lineages: BTreeMap<String, TargetLineage<'a>> = BTreeMap::new();
     for link in valid_links.values() {
@@ -1259,12 +1502,13 @@ fn solve_revocations_and_seals<'a>(
                     .map(|tl| tl.ancestors.as_slice())
                     .unwrap_or(&[]);
                 if let Some(signer_kind) = check_active_revocation_role(
-                    &rev.issuer,
+                    &rev.signers,
+                    true,
                     &rev.captured_at,
                     &rev.rec_ref,
                     target_link,
                     ancs,
-                    tenures,
+                    root_auth,
                     succ,
                     shown_opt,
                 ) {
@@ -1292,7 +1536,9 @@ fn solve_revocations_and_seals<'a>(
                     continue;
                 };
                 let seal_rec = &opened_records[seal_idx];
-                if !seal_rec.all_sigs_ok || seal_rec.kind_path().as_deref() != Some(KIND_EPOCH_SEAL)
+                if !seal_rec.all_sigs_ok
+                    || def_auth_by_idx[seal_idx] != DefAuthStatus::Authenticated
+                    || seal_rec.kind_path().as_deref() != Some(KIND_EPOCH_SEAL)
                 {
                     continue;
                 }
@@ -1313,7 +1559,7 @@ fn solve_revocations_and_seals<'a>(
                     any_sig_failed_by_idx,
                     body_result_by_idx,
                     rev_map,
-                    tenures,
+                    root_auth,
                     succ,
                 ) {
                     for cov_ref in covered_refs {
@@ -1338,12 +1584,13 @@ fn solve_revocations_and_seals<'a>(
             .map(|tl| tl.ancestors.as_slice())
             .unwrap_or(&[]);
         if check_active_revocation_role(
-            &rev.issuer,
+            &rev.signers,
+            true,
             &rev.captured_at,
             &rev.rec_ref,
             target_link,
             ancs,
-            tenures,
+            root_auth,
             succ,
             None,
         )
@@ -1371,12 +1618,13 @@ fn solve_revocations_and_seals<'a>(
                 .map(|tl| tl.ancestors.as_slice())
                 .unwrap_or(&[]);
             if check_active_revocation_role(
-                &rev.issuer,
+                &rev.signers,
+                true,
                 &rev.captured_at,
                 &rev.rec_ref,
                 target_link,
                 ancs,
-                tenures,
+                root_auth,
                 succ,
                 Some(&last_shown),
             )
@@ -1391,12 +1639,13 @@ fn solve_revocations_and_seals<'a>(
             let probe_shown =
                 compute_shown_times(&build_rev_map(&probe_indices, Some(&last_shown)));
             if check_active_revocation_role(
-                &rev.issuer,
+                &rev.signers,
+                true,
                 &rev.captured_at,
                 &rev.rec_ref,
                 target_link,
                 ancs,
-                tenures,
+                root_auth,
                 succ,
                 Some(&probe_shown),
             )
@@ -1425,25 +1674,41 @@ fn solve_revocations_and_seals<'a>(
 }
 
 /// Computes qualifying seal timestamps (`rec_ref -> [seal.capturedAt]`) under a given open root
-/// set (`P.body.roots[*].key`), used by `A6` Slice 2 §3.5 pre-change custodian endorsement sealing.
+/// set & threshold (`P.body.roots[*].key`, `P.body.threshold`), used by `A6` Slice 2 §3.5
+/// pre-change custodian endorsement sealing.
 pub(crate) fn compute_qualifying_shown_times_for_roots(
     opened_records: &[OpenedRecord],
     opened_by_ref: &BTreeMap<String, usize>,
     any_sig_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
+    def_auth_by_idx: &[DefAuthStatus],
     seal_covered_records: &BTreeMap<String, BTreeSet<String>>,
     prior_roots: &BTreeSet<String>,
+    prior_threshold: usize,
+    suite: Suite,
 ) -> BTreeMap<String, Vec<UtcInstant>> {
-    let tenures: Vec<RootTenure> = prior_roots
-        .iter()
-        .map(|k| RootTenure {
-            key: k.clone(),
+    let root_auth = if suite.is_cnsa2_v1() {
+        RootAuthority::Revisions(vec![RootRevision {
+            state_ref: None,
+            roots: prior_roots.clone(),
+            threshold: prior_threshold,
             admitted_at: None,
-            ended_by: None,
-        })
-        .collect();
+            superseded_by: None,
+        }])
+    } else {
+        RootAuthority::LegacyTenures(
+            prior_roots
+                .iter()
+                .map(|k| RootTenure {
+                    key: k.clone(),
+                    admitted_at: None,
+                    ended_by: None,
+                })
+                .collect(),
+        )
+    };
     let (valid_links, succ, auth_revocations) =
-        collect_authority_records(opened_records, body_result_by_idx);
+        collect_authority_records(opened_records, body_result_by_idx, def_auth_by_idx, suite);
     let (_, _, _, shown_times_by_ref) = solve_revocations_and_seals(
         &valid_links,
         &succ,
@@ -1452,31 +1717,35 @@ pub(crate) fn compute_qualifying_shown_times_for_roots(
         opened_by_ref,
         any_sig_failed_by_idx,
         body_result_by_idx,
+        def_auth_by_idx,
         seal_covered_records,
-        &tenures,
+        &root_auth,
     );
     shown_times_by_ref
 }
 
-/// Computes `VERIFY-V2.md` §6.3a / Amendment A5 / Amendment A6 Slice 2 / Amendment A7 §3
-/// `authority` findings for all opened records other than exempt kinds (`Principal`, `Succession`,
-/// `DefinitionPublished`, `ChainStarted`, `Deployment`, `RootsChanged`, `RootChangeApproval`),
-/// marks `authority_ok_by_idx` for records whose `authority` finding is `"ok"`, and returns the
-/// set of `EpochSeal` references satisfying `A7` §4.6 under `tenures`.
+/// Computes `VERIFY-V2.md` §6.3a / Amendment A5 / Amendment A6 Slice 2 / Amendment A7 §3 /
+/// Amendment A12 §4 `authority` findings for all opened records other than exempt kinds
+/// (`Principal`, `Succession`, `DefinitionPublished`, `ChainStarted`, `Deployment`,
+/// `RootsChanged`, `RootChangeApproval`), marks `authority_ok_by_idx` for records whose
+/// `authority` finding is `"ok"`, and returns the set of `EpochSeal` references satisfying
+/// `A7` §4.6 under `root_auth`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_authority_findings(
     opened_records: &[OpenedRecord],
     opened_by_ref: &BTreeMap<String, usize>,
     any_sig_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
+    def_auth_by_idx: &[DefAuthStatus],
     multi_sig_mismatch_by_idx: &[bool],
     seal_covered_records: &BTreeMap<String, BTreeSet<String>>,
-    tenures: &[RootTenure],
+    root_auth: &RootAuthority,
     authority_ok_by_idx: &mut [bool],
     findings: &mut Vec<Finding>,
 ) -> BTreeSet<String> {
+    let suite = root_auth.suite();
     let (valid_links, succ, auth_revocations) =
-        collect_authority_records(opened_records, body_result_by_idx);
+        collect_authority_records(opened_records, body_result_by_idx, def_auth_by_idx, suite);
     let (target_lineages, active_rev_indices, entitled_revocations_by_target, shown_times_by_ref) =
         solve_revocations_and_seals(
             &valid_links,
@@ -1486,8 +1755,9 @@ pub(crate) fn compute_authority_findings(
             opened_by_ref,
             any_sig_failed_by_idx,
             body_result_by_idx,
+            def_auth_by_idx,
             seal_covered_records,
-            tenures,
+            root_auth,
         );
     let auth_rev_refs: BTreeSet<String> =
         auth_revocations.iter().map(|r| r.rec_ref.clone()).collect();
@@ -1501,48 +1771,82 @@ pub(crate) fn compute_authority_findings(
         if is_exempt_from_a5_authority(kind_path.as_deref()) {
             continue;
         }
-        let finding = match kind_path.as_deref() {
-            Some(KIND_ENDORSEMENT | KIND_BADGE) => evaluate_link_record(
-                rec_idx,
-                rec,
-                &valid_links,
-                opened_records,
-                opened_by_ref,
-                any_sig_failed_by_idx,
-                body_result_by_idx,
-                &entitled_revocations_by_target,
-                tenures,
-                &succ,
-                &shown_times_by_ref,
-            ),
-            Some(KIND_REVOCATION) => evaluate_revocation_record(
-                rec_idx,
-                rec,
-                opened_records,
-                opened_by_ref,
-                any_sig_failed_by_idx,
-                body_result_by_idx,
-                &valid_links,
-                &target_lineages,
-                &auth_rev_refs,
-                &active_rev_refs,
-                tenures,
-                &succ,
-                &shown_times_by_ref,
-            ),
-            _ => evaluate_ordinary_record(
-                rec,
-                multi_sig_mismatch_by_idx[rec_idx],
-                &valid_links,
-                opened_records,
-                opened_by_ref,
-                any_sig_failed_by_idx,
-                body_result_by_idx,
-                &entitled_revocations_by_target,
-                tenures,
-                &succ,
-                &shown_times_by_ref,
-            ),
+        let finding = if def_auth_by_idx[rec_idx] == DefAuthStatus::CoreMismatch {
+            Finding::new(
+                2,
+                &rec.rec_ref,
+                "authority",
+                "failed",
+                "core_definition_mismatch",
+                rec.payload
+                    .get("schemaRef")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            )
+        } else if body_result_by_idx[rec_idx] == "ok"
+            && rec.all_sigs_ok
+            && def_auth_by_idx[rec_idx] != DefAuthStatus::Authenticated
+        {
+            let res = if def_auth_by_idx[rec_idx] == DefAuthStatus::Failed {
+                "failed"
+            } else {
+                "incomplete"
+            };
+            Finding::new(
+                2,
+                &rec.rec_ref,
+                "authority",
+                res,
+                "unauthenticated_definition",
+                rec.payload
+                    .get("schemaRef")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            )
+        } else {
+            match kind_path.as_deref() {
+                Some(KIND_ENDORSEMENT | KIND_BADGE) => evaluate_link_record(
+                    rec_idx,
+                    rec,
+                    &valid_links,
+                    opened_records,
+                    opened_by_ref,
+                    any_sig_failed_by_idx,
+                    body_result_by_idx,
+                    &entitled_revocations_by_target,
+                    root_auth,
+                    &succ,
+                    &shown_times_by_ref,
+                ),
+                Some(KIND_REVOCATION) => evaluate_revocation_record(
+                    rec_idx,
+                    rec,
+                    opened_records,
+                    opened_by_ref,
+                    any_sig_failed_by_idx,
+                    body_result_by_idx,
+                    &valid_links,
+                    &target_lineages,
+                    &auth_rev_refs,
+                    &active_rev_refs,
+                    root_auth,
+                    &succ,
+                    &shown_times_by_ref,
+                ),
+                _ => evaluate_ordinary_record(
+                    rec,
+                    multi_sig_mismatch_by_idx[rec_idx],
+                    &valid_links,
+                    opened_records,
+                    opened_by_ref,
+                    any_sig_failed_by_idx,
+                    body_result_by_idx,
+                    &entitled_revocations_by_target,
+                    root_auth,
+                    &succ,
+                    &shown_times_by_ref,
+                ),
+            }
         };
         if finding.result == "ok" {
             authority_ok_by_idx[rec_idx] = true;
@@ -1561,6 +1865,7 @@ pub(crate) fn compute_authority_findings(
         let seal_rec = &opened_records[seal_idx];
         if !seal_rec.all_sigs_ok
             || body_result_by_idx[seal_idx] != "ok"
+            || def_auth_by_idx[seal_idx] != DefAuthStatus::Authenticated
             || seal_rec.kind_path().as_deref() != Some(KIND_EPOCH_SEAL)
         {
             continue;
@@ -1582,7 +1887,7 @@ pub(crate) fn compute_authority_findings(
             any_sig_failed_by_idx,
             body_result_by_idx,
             &entitled_revocations_by_target,
-            tenures,
+            root_auth,
             &succ,
         ) {
             qualifying_seal_refs.insert(seal_ref.clone());
@@ -1623,7 +1928,7 @@ fn evaluate_link_record(
     any_sig_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
     entitled_revocations_by_target: &BTreeMap<String, Vec<ApplicableEnding>>,
-    tenures: &[RootTenure],
+    root_auth: &RootAuthority,
     succ: &SuccessionIndex,
     shown_times_by_ref: &BTreeMap<String, Vec<UtcInstant>>,
 ) -> Finding {
@@ -1631,6 +1936,7 @@ fn evaluate_link_record(
         return Finding::new(2, &rec.rec_ref, "authority", "failed", "not_covered", None);
     }
 
+    let suite = root_auth.suite();
     let issuer = rec.signers[0].as_str();
     let rec_time = rec
         .payload
@@ -1643,7 +1949,7 @@ fn evaluate_link_record(
         .and_then(Value::as_object)
         .is_some_and(|b| b.contains_key("parent"));
 
-    // Bullet 1: No `parent` (`A5` §5 + `A6` Slice 2 §4.3.1):
+    // Bullet 1: No `parent` (`A5` §5 + `A6` Slice 2 §4.3.1 + `A12` §4.1.3 R1 quorum):
     if !has_parent_field {
         let subj = rec
             .payload
@@ -1667,21 +1973,31 @@ fn evaluate_link_record(
             return Finding::new(2, &rec.rec_ref, "authority", "failed", "not_covered", None);
         };
 
-        match evaluate_root_tenure(tenures, issuer, t) {
-            RootTenureMatch::NoTenure => {
+        match root_auth.evaluate_root_act(&rec.signers, rec.all_sigs_ok, t) {
+            RootActMatch::NoStanding(about_kid) => {
                 return Finding::new(
                     2,
                     &rec.rec_ref,
                     "authority",
                     "failed",
                     "no_standing",
-                    Some(issuer.to_string()),
+                    Some(about_kid),
                 );
             }
-            RootTenureMatch::PredatesAdmission => {
+            RootActMatch::PredatesAdmission => {
                 return Finding::new(2, &rec.rec_ref, "authority", "failed", "not_covered", None);
             }
-            RootTenureMatch::Open => {
+            RootActMatch::QuorumNotMet => {
+                return Finding::new(
+                    2,
+                    &rec.rec_ref,
+                    "authority",
+                    "failed",
+                    "quorum_not_met",
+                    None,
+                );
+            }
+            RootActMatch::Open => {
                 return Finding::new(
                     2,
                     &rec.rec_ref,
@@ -1691,7 +2007,7 @@ fn evaluate_link_record(
                     Some(issuer.to_string()),
                 );
             }
-            RootTenureMatch::Closed { end_ref, end_time } => {
+            RootActMatch::Closed { end_ref, end_time } => {
                 let self_step = StepInfo {
                     rec_ref: &rec.rec_ref,
                     issuer,
@@ -1707,7 +2023,7 @@ fn evaluate_link_record(
                     &[],
                     &self_step,
                     entitled_revocations_by_target,
-                    tenures,
+                    root_auth,
                     succ,
                     shown_times_by_ref,
                 ) {
@@ -1747,11 +2063,9 @@ fn evaluate_link_record(
     }
 
     // Bullet 2: With `parent` — apply Rows 1–4, else `failed / not_covered / null` (`A5` §5).
-    if let Some(this_node) = parse_link_node(rec) {
-        let parent_ref = this_node
-            .parent
-            .clone()
-            .expect("has_parent_field was checked");
+    if let Some(this_node) = parse_link_node(rec, suite)
+        && let Some(parent_ref) = this_node.parent.clone()
+    {
         let final_step = StepInfo {
             rec_ref: &this_node.rec_ref,
             issuer: &this_node.issuer,
@@ -1766,7 +2080,7 @@ fn evaluate_link_record(
             opened_by_ref,
             any_sig_failed_by_idx,
             body_result_by_idx,
-            tenures,
+            root_auth,
             succ,
             None,
         ) {
@@ -1776,7 +2090,7 @@ fn evaluate_link_record(
                     parent_chain,
                     &final_step,
                     entitled_revocations_by_target,
-                    tenures,
+                    root_auth,
                     succ,
                     shown_times_by_ref,
                 ) {
@@ -1821,7 +2135,7 @@ fn evaluate_link_record(
                     carried_parents,
                     &final_step,
                     entitled_revocations_by_target,
-                    tenures,
+                    root_auth,
                     succ,
                     shown_times_by_ref,
                 );
@@ -1851,18 +2165,7 @@ fn evaluate_link_record(
         }
     }
 
-    if has_no_standing(issuer, rec_time.as_ref(), valid_links, tenures, succ) {
-        Finding::new(
-            2,
-            &rec.rec_ref,
-            "authority",
-            "failed",
-            "no_standing",
-            Some(issuer.to_string()),
-        )
-    } else {
-        Finding::new(2, &rec.rec_ref, "authority", "failed", "not_covered", None)
-    }
+    Finding::new(2, &rec.rec_ref, "authority", "failed", "not_covered", None)
 }
 
 fn evaluate_revocation_record(
@@ -1876,7 +2179,7 @@ fn evaluate_revocation_record(
     target_lineages: &BTreeMap<String, TargetLineage<'_>>,
     auth_rev_refs: &BTreeSet<String>,
     active_rev_refs: &BTreeSet<String>,
-    tenures: &[RootTenure],
+    root_auth: &RootAuthority,
     succ: &SuccessionIndex,
     shown_times_by_ref: &BTreeMap<String, Vec<UtcInstant>>,
 ) -> Finding {
@@ -1884,6 +2187,7 @@ fn evaluate_revocation_record(
         return Finding::new(2, &rec.rec_ref, "authority", "failed", "not_covered", None);
     }
 
+    let suite = root_auth.suite();
     let issuer = rec.signers[0].as_str();
     let Some(target) = rec
         .payload
@@ -1907,17 +2211,19 @@ fn evaluate_revocation_record(
         let lineage = target_lineages.get(target);
         let ancs = lineage.map(|tl| tl.ancestors.as_slice()).unwrap_or(&[]);
 
-        // Row 1: `target` is authority-stating and the issuer is entitled (§6 + `A6` Slice 2 §4.3.2).
+        // Row 1: `target` is authority-stating and the signer(s) are entitled
+        // (`A5` §6 + `A6` Slice 2 §4.3.2 + `A12` R1).
         let row1_entitled = if auth_rev_refs.contains(&rec.rec_ref) {
             active_rev_refs.contains(&rec.rec_ref)
         } else {
             check_active_revocation_role(
-                issuer,
+                &rec.signers,
+                rec.all_sigs_ok,
                 &rev_time,
                 &rec.rec_ref,
                 target_link,
                 ancs,
-                tenures,
+                root_auth,
                 succ,
                 Some(shown_times_by_ref),
             )
@@ -1934,50 +2240,89 @@ fn evaluate_revocation_record(
             );
         }
 
-        // `A6` Slice 2 §4.3.2: a removed root `R_old` revoking a deployment grant without a
-        // qualifying seal `< R_end.capturedAt` fails with `ended` (`rev_time >= end_time`) or
-        // `incomplete / time_rests_on_the_signer` (`rev_time < end_time`).
-        let root_match = evaluate_root_tenure(tenures, issuer, &rev_time);
-        if target_reaches_deployment_root(target_link, ancs, tenures)
-            && let RootTenureMatch::Closed { end_ref, end_time } = &root_match
-        {
-            return if rev_time >= *end_time {
-                Finding::new(
-                    2,
-                    &rec.rec_ref,
-                    "authority",
-                    "failed",
-                    "ended",
-                    Some(end_ref.clone()),
-                )
-            } else {
-                Finding::new(
-                    2,
-                    &rec.rec_ref,
-                    "authority",
-                    "incomplete",
-                    "time_rests_on_the_signer",
-                    Some(end_ref.clone()),
-                )
-            };
+        let root_match = root_auth.evaluate_root_act(&rec.signers, rec.all_sigs_ok, &rev_time);
+        let reaches_root = target_reaches_deployment_root(target_link, ancs, root_auth);
+
+        // `A6` Slice 2 §4.3.2 + `A12` §4.1.3 R1 direct root-signed revocation failure/incomplete outcomes.
+        if reaches_root {
+            match &root_match {
+                RootActMatch::Closed { end_ref, end_time } => {
+                    return if rev_time >= *end_time {
+                        Finding::new(
+                            2,
+                            &rec.rec_ref,
+                            "authority",
+                            "failed",
+                            "ended",
+                            Some(end_ref.clone()),
+                        )
+                    } else {
+                        Finding::new(
+                            2,
+                            &rec.rec_ref,
+                            "authority",
+                            "incomplete",
+                            "time_rests_on_the_signer",
+                            Some(end_ref.clone()),
+                        )
+                    };
+                }
+                RootActMatch::QuorumNotMet => {
+                    return Finding::new(
+                        2,
+                        &rec.rec_ref,
+                        "authority",
+                        "failed",
+                        "quorum_not_met",
+                        None,
+                    );
+                }
+                RootActMatch::PredatesAdmission if root_auth.is_cnsa2() => {
+                    return Finding::new(
+                        2,
+                        &rec.rec_ref,
+                        "authority",
+                        "failed",
+                        "not_covered",
+                        None,
+                    );
+                }
+                RootActMatch::NoStanding(about_kid) if root_auth.is_cnsa2() => {
+                    return Finding::new(
+                        2,
+                        &rec.rec_ref,
+                        "authority",
+                        "failed",
+                        "no_standing",
+                        Some(about_kid.clone()),
+                    );
+                }
+                _ => {}
+            }
         }
 
-        // Row 2: `target` is authority-stating, the issuer is not shown entitled by the carried
+        // Row 2: `target` is authority-stating, the signer(s) are not shown entitled by the carried
         // links, and the top carried link above `target` names a parent that might yet be a valid grant.
-        let non_root_role = non_root_revocation_role(issuer, &rev_time, target_link, ancs, succ);
+        let non_root_role =
+            non_root_revocation_role(&rec.signers, &rev_time, target_link, ancs, succ, suite);
         let non_root_handover_ok =
             non_root_satisfies_handover_rule(issuer, &rec.rec_ref, succ, Some(shown_times_by_ref));
         let root_can_revoke_above = match &root_match {
-            RootTenureMatch::Open => true,
-            RootTenureMatch::Closed { end_time, .. } => shown_times_by_ref
+            RootActMatch::Open => true,
+            RootActMatch::Closed { end_time, .. } => shown_times_by_ref
                 .get(&rec.rec_ref)
                 .is_some_and(|seals| seals.iter().any(|s| s < end_time)),
-            RootTenureMatch::NoTenure | RootTenureMatch::PredatesAdmission => false,
+            RootActMatch::NoStanding(_)
+            | RootActMatch::PredatesAdmission
+            | RootActMatch::QuorumNotMet => false,
         };
+        let single_non_root_candidate = !suite.is_cnsa2_v1()
+            || (rec.signers.len() == 1 && is_non_root_keyid_for_suite(issuer, suite));
         let can_be_entitled_above = root_can_revoke_above
-            || (non_root_role.is_none()
+            || (single_non_root_candidate
+                && non_root_role.is_none()
                 && non_root_handover_ok
-                && matches!(root_match, RootTenureMatch::NoTenure));
+                && matches!(root_match, RootActMatch::NoStanding(_)));
 
         if can_be_entitled_above
             && let Some(missing_parent) = lineage.and_then(|tl| tl.missing_top_parent.as_ref())
@@ -1992,7 +2337,7 @@ fn evaluate_revocation_record(
             );
         }
 
-        if let RootTenureMatch::Closed { end_ref, end_time } = &root_match
+        if let RootActMatch::Closed { end_ref, end_time } = &root_match
             && lineage
                 .and_then(|tl| tl.missing_top_parent.as_ref())
                 .is_some()
@@ -2015,6 +2360,38 @@ fn evaluate_revocation_record(
                     "time_rests_on_the_signer",
                     Some(end_ref.clone()),
                 )
+            };
+        }
+
+        if suite.is_cnsa2_v1() && rec.signers.len() > 1 {
+            return match root_match {
+                RootActMatch::QuorumNotMet => Finding::new(
+                    2,
+                    &rec.rec_ref,
+                    "authority",
+                    "failed",
+                    "quorum_not_met",
+                    None,
+                ),
+                RootActMatch::PredatesAdmission => {
+                    Finding::new(2, &rec.rec_ref, "authority", "failed", "not_covered", None)
+                }
+                RootActMatch::NoStanding(about_kid) => Finding::new(
+                    2,
+                    &rec.rec_ref,
+                    "authority",
+                    "failed",
+                    "no_standing",
+                    Some(about_kid),
+                ),
+                _ => Finding::new(
+                    2,
+                    &rec.rec_ref,
+                    "authority",
+                    "failed",
+                    "no_standing",
+                    Some(issuer.to_string()),
+                ),
             };
         }
 
@@ -2061,7 +2438,7 @@ fn evaluate_ordinary_record(
     any_sig_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
     entitled_revocations_by_target: &BTreeMap<String, Vec<ApplicableEnding>>,
-    tenures: &[RootTenure],
+    root_auth: &RootAuthority,
     succ: &SuccessionIndex,
     shown_times_by_ref: &BTreeMap<String, Vec<UtcInstant>>,
 ) -> Finding {
@@ -2086,7 +2463,7 @@ fn evaluate_ordinary_record(
             any_sig_failed_by_idx,
             body_result_by_idx,
             entitled_revocations_by_target,
-            tenures,
+            root_auth,
             succ,
             shown_times_by_ref,
         );
@@ -2127,7 +2504,7 @@ fn evaluate_ordinary_record_for_signer(
     any_sig_failed_by_idx: &[bool],
     body_result_by_idx: &[String],
     entitled_revocations_by_target: &BTreeMap<String, Vec<ApplicableEnding>>,
-    tenures: &[RootTenure],
+    root_auth: &RootAuthority,
     succ: &SuccessionIndex,
     shown_times_by_ref: &BTreeMap<String, Vec<UtcInstant>>,
 ) -> Finding {
@@ -2168,17 +2545,20 @@ fn evaluate_ordinary_record_for_signer(
                 opened_by_ref,
                 any_sig_failed_by_idx,
                 body_result_by_idx,
-                tenures,
+                root_auth,
                 succ,
                 Some((rec, rec_time)),
             ) {
                 LineageWalk::FullCandidate(chain) => {
-                    let last_ref = &chain.last().unwrap().rec_ref;
+                    let Some(last_link) = chain.last() else {
+                        continue;
+                    };
+                    let last_ref = &last_link.rec_ref;
                     match evaluate_steps_against_endings(
                         &chain,
                         &final_step,
                         entitled_revocations_by_target,
-                        tenures,
+                        root_auth,
                         succ,
                         shown_times_by_ref,
                     ) {
@@ -2216,7 +2596,7 @@ fn evaluate_ordinary_record_for_signer(
                         &carried_links,
                         &final_step,
                         entitled_revocations_by_target,
-                        tenures,
+                        root_auth,
                         succ,
                         shown_times_by_ref,
                     );
@@ -2267,7 +2647,7 @@ fn evaluate_ordinary_record_for_signer(
             Some(end_ref),
         );
     }
-    if has_no_standing(issuer, rec_time_opt.as_ref(), valid_links, tenures, succ) {
+    if has_no_standing(issuer, rec_time_opt.as_ref(), valid_links, root_auth, succ) {
         Finding::new(
             2,
             &rec.rec_ref,

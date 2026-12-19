@@ -1,6 +1,7 @@
+use super::suite::{DigestBytes, HashAlg};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 use std::collections::BTreeSet;
 
 pub const MAX_SAFE_INT: i64 = 9_007_199_254_740_991; // 2^53 - 1
@@ -8,6 +9,10 @@ pub const MIN_SAFE_INT: i64 = -9_007_199_254_740_991; // -(2^53 - 1)
 
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
+}
+
+pub fn sha384_bytes(data: &[u8]) -> [u8; 48] {
+    Sha384::digest(data).into()
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
@@ -19,8 +24,8 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-pub fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
-    if hex_str.len() != 64 {
+pub fn decode_hex_exact_lower<const N: usize>(hex_str: &str) -> Option<[u8; N]> {
+    if hex_str.len() != N * 2 {
         return None;
     }
     if !hex_str
@@ -29,41 +34,126 @@ pub fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
     {
         return None;
     }
-    let mut out = [0u8; 32];
+    let mut out = [0u8; N];
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(out)
 }
 
-pub fn is_lower_hex_64(s: &str) -> bool {
-    s.len() == 64
+pub fn decode_hex_32(hex_str: &str) -> Option<[u8; 32]> {
+    decode_hex_exact_lower::<32>(hex_str)
+}
+
+pub fn decode_hex_48(hex_str: &str) -> Option<[u8; 48]> {
+    decode_hex_exact_lower::<48>(hex_str)
+}
+
+pub fn is_lower_hex_len(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len
         && s.bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
+pub fn is_lower_hex_nonempty(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+pub fn is_lower_hex_64(s: &str) -> bool {
+    is_lower_hex_len(s, 64)
+}
+
+pub fn is_lower_hex_96(s: &str) -> bool {
+    is_lower_hex_len(s, 96)
+}
+
+pub fn is_hash_alg_tag(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+/// Parses `<scheme>:<hash_alg>:<lower_hex>` (hash-neutral grammar per A12 §3.1).
+pub fn parse_typed_ref(s: &str) -> Option<(&str, &str, &str)> {
+    let (scheme, rest) = s.split_once(':')?;
+    let (hash_tag, hex_str) = rest.split_once(':')?;
+    if !matches!(scheme, "bytes" | "evidence" | "event")
+        || !is_hash_alg_tag(hash_tag)
+        || !is_lower_hex_nonempty(hex_str)
+    {
+        return None;
+    }
+    Some((scheme, hash_tag, hex_str))
+}
+
+/// Parses `key:<alg>:<hash_alg>:<lower_hex>` (hash-neutral grammar per A12 §3.1).
+pub fn parse_keyid(s: &str) -> Option<(&str, &str, &str)> {
+    let rest = s.strip_prefix("key:")?;
+    let (alg, rest2) = rest.split_once(':')?;
+    let (hash_tag, hex_str) = rest2.split_once(':')?;
+    if !is_hash_alg_tag(alg) || !is_hash_alg_tag(hash_tag) || !is_lower_hex_nonempty(hex_str) {
+        return None;
+    }
+    Some((alg, hash_tag, hex_str))
+}
+
+pub fn is_keyid_for_hash(s: &str, hash_alg: HashAlg) -> bool {
+    parse_keyid(s).is_some_and(|(_, tag, hex)| {
+        tag == hash_alg.tag() && is_lower_hex_len(hex, hash_alg.hex_len())
+    })
+}
+
+pub fn is_keyid_for_suite(s: &str, suite: super::suite::Suite) -> bool {
+    let hash_alg = suite.hash_alg();
+    parse_keyid(s).is_some_and(|(alg, tag, hex)| {
+        suite.is_registered_algorithm(alg)
+            && tag == hash_alg.tag()
+            && is_lower_hex_len(hex, hash_alg.hex_len())
+    })
+}
+
+pub fn is_bytes_ref_for(s: &str, alg: HashAlg) -> bool {
+    DigestBytes::parse_ref_digest(s, "bytes", alg).is_some()
+}
+
+pub fn is_event_ref_for(s: &str, alg: HashAlg) -> bool {
+    DigestBytes::parse_ref_digest(s, "event", alg).is_some()
+}
+
+pub fn is_evidence_ref_for(s: &str, alg: HashAlg) -> bool {
+    DigestBytes::parse_ref_digest(s, "evidence", alg).is_some()
+}
+
 pub fn is_bytes_ref(s: &str) -> bool {
-    s.strip_prefix("bytes:sha256:").is_some_and(is_lower_hex_64)
+    is_bytes_ref_for(s, HashAlg::Sha256)
 }
 
 pub fn is_event_ref(s: &str) -> bool {
-    s.strip_prefix("event:sha256:").is_some_and(is_lower_hex_64)
+    is_event_ref_for(s, HashAlg::Sha256)
 }
 
 pub fn is_evidence_ref(s: &str) -> bool {
-    s.strip_prefix("evidence:sha256:")
-        .is_some_and(is_lower_hex_64)
+    is_evidence_ref_for(s, HashAlg::Sha256)
+}
+
+pub fn bytes_ref_for(data: &[u8], alg: HashAlg) -> String {
+    let d = alg.hash(data);
+    format!("bytes:{}:{}", alg.tag(), d.to_hex())
+}
+
+pub fn evidence_ref_for(payload_bytes: &[u8], alg: HashAlg) -> String {
+    let d = alg.hash(payload_bytes);
+    format!("evidence:{}:{}", alg.tag(), d.to_hex())
 }
 
 pub fn bytes_ref_of(data: &[u8]) -> String {
-    format!("bytes:sha256:{}", hex_encode(&sha256_bytes(data)))
+    bytes_ref_for(data, HashAlg::Sha256)
 }
 
 pub fn evidence_ref_of(payload_bytes: &[u8]) -> String {
-    format!(
-        "evidence:sha256:{}",
-        hex_encode(&sha256_bytes(payload_bytes))
-    )
+    evidence_ref_for(payload_bytes, HashAlg::Sha256)
 }
 
 /// §2.5 standard padded base64 (may decode to zero bytes, e.g. empty blob).

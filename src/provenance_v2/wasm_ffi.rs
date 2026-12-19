@@ -1,4 +1,4 @@
-use super::{R5E_API_CHAIN_REF, R5E_API_PUBLISHER_PIN, VerifyOptions, verify_bundle_bytes};
+use super::{R5E_API_CHAIN_REF, R5E_API_PUBLISHER_PIN, Suite, VerifyOptions, verify_bundle_bytes};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -8,11 +8,15 @@ struct WasmOptionsInput {
     #[serde(default)]
     profile: Option<String>,
     #[serde(default)]
+    suite_profile: Option<String>,
+    #[serde(default)]
     trusted_profiles: Vec<String>,
     #[serde(default)]
     trusted_publishers: Vec<String>,
     #[serde(default)]
     publishers: Vec<String>,
+    #[serde(default)]
+    r5e_endorsers: Vec<String>,
     #[serde(default)]
     trusted_roots: Option<Vec<String>>,
     #[serde(default)]
@@ -33,10 +37,25 @@ pub fn verify_v2_ffi_bytes(bundle_bytes: &[u8], opts_bytes: &[u8]) -> Vec<u8> {
                 opts.trusted_profiles.extend(parsed.trusted_profiles);
                 opts.trusted_publishers.extend(parsed.trusted_publishers);
                 opts.trusted_publishers.extend(parsed.publishers);
+                opts.r5e_endorsers.extend(parsed.r5e_endorsers);
                 opts.trusted_roots = parsed
                     .trusted_roots
                     .map(|roots| roots.into_iter().collect());
                 opts.trusted_chain = parsed.trusted_chain;
+                if let Some(sp) = parsed.suite_profile {
+                    match sp.as_str() {
+                        "cnsa2-v1" | "r5e.suite/cnsa2-v1" => opts.suite = Suite::Cnsa2V1,
+                        "legacy-v2-sha256" => opts.suite = Suite::LegacyV2Sha256,
+                        other => {
+                            return serde_json::to_vec(&json!({
+                                "ok": false,
+                                "exitCode": 2,
+                                "error": format!("unknown suiteProfile '{other}' (supported: cnsa2-v1, legacy-v2-sha256)"),
+                            }))
+                            .unwrap_or_default();
+                        }
+                    }
+                }
                 if let Some(prof) = parsed.profile {
                     if prof != "r5e-api" {
                         return serde_json::to_vec(&json!({
@@ -46,6 +65,7 @@ pub fn verify_v2_ffi_bytes(bundle_bytes: &[u8], opts_bytes: &[u8]) -> Vec<u8> {
                         }))
                         .unwrap_or_default();
                     }
+                    opts.suite = Suite::LegacyV2Sha256;
                     if opts.trusted_roots.is_none() {
                         if opts.trusted_chain.is_some() {
                             return serde_json::to_vec(&json!({

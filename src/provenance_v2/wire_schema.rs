@@ -1,4 +1,8 @@
-use super::canonical::{is_valid_wire_datetime, parse_v2_integer};
+use super::canonical::{
+    is_bytes_ref_for, is_event_ref_for, is_evidence_ref_for, is_keyid_for_hash,
+    is_valid_wire_datetime, parse_v2_integer,
+};
+use super::suite::{DigestBytes, Suite};
 use serde_json::Value;
 use std::sync::LazyLock;
 
@@ -47,6 +51,17 @@ pub enum WireSchemaKind {
 }
 
 pub fn validate_wire_schema(kind: WireSchemaKind, instance: &Value) -> bool {
+    validate_wire_schema_for_suite(kind, instance, None)
+}
+
+/// Validates `instance` against an embedded wire JSON schema.
+/// When `enforce_suite` is `Some(suite)`, hash-neutral `$defs/common/$defs/*` ref, digest, and
+/// keyid patterns are additionally constrained to `suite.hash_alg()` (exact hash tag and digest length).
+pub fn validate_wire_schema_for_suite(
+    kind: WireSchemaKind,
+    instance: &Value,
+    enforce_suite: Option<Suite>,
+) -> bool {
     let root = match kind {
         WireSchemaKind::Export => &*EXPORT_SCHEMA,
         WireSchemaKind::SignedEvidence => &*SIGNED_EVIDENCE_SCHEMA,
@@ -54,11 +69,19 @@ pub fn validate_wire_schema(kind: WireSchemaKind, instance: &Value) -> bool {
         WireSchemaKind::CaptureProfile => &*CAPTURE_PROFILE_SCHEMA,
         WireSchemaKind::EpochManifest => &*EPOCH_MANIFEST_SCHEMA,
     };
-    validate_against_schema(root, instance)
+    validate_against_schema_with_suite(root, instance, enforce_suite)
 }
 
 pub fn validate_against_schema(root: &Value, instance: &Value) -> bool {
-    validate_node(root, root, instance)
+    validate_against_schema_with_suite(root, instance, None)
+}
+
+pub fn validate_against_schema_with_suite(
+    root: &Value,
+    instance: &Value,
+    enforce_suite: Option<Suite>,
+) -> bool {
+    validate_node(root, root, instance, enforce_suite)
 }
 
 fn resolve_local_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
@@ -107,7 +130,32 @@ pub fn matches_wire_pattern(pattern: &str, text: &str) -> bool {
     false
 }
 
-fn validate_node(root: &Value, schema: &Value, instance: &Value) -> bool {
+fn check_suite_common_ref(ref_str: &str, instance: &Value, suite: Suite) -> bool {
+    let Some(s) = instance.as_str() else {
+        return true;
+    };
+    let hash_alg = suite.hash_alg();
+    match ref_str {
+        "#/$defs/common/$defs/BytesRef" => is_bytes_ref_for(s, hash_alg),
+        "#/$defs/common/$defs/EventRef" => is_event_ref_for(s, hash_alg),
+        "#/$defs/common/$defs/EvidenceRef" => is_evidence_ref_for(s, hash_alg),
+        "#/$defs/common/$defs/ExactRef" => {
+            is_bytes_ref_for(s, hash_alg)
+                || is_evidence_ref_for(s, hash_alg)
+                || is_event_ref_for(s, hash_alg)
+        }
+        "#/$defs/common/$defs/Digest" => DigestBytes::parse_tagged(s, hash_alg).is_some(),
+        "#/$defs/common/$defs/KeyID" => is_keyid_for_hash(s, hash_alg),
+        _ => true,
+    }
+}
+
+fn validate_node(
+    root: &Value,
+    schema: &Value,
+    instance: &Value,
+    enforce_suite: Option<Suite>,
+) -> bool {
     if let Value::Bool(b) = schema {
         return *b;
     }
@@ -122,7 +170,12 @@ fn validate_node(root: &Value, schema: &Value, instance: &Value) -> bool {
         let Some(target) = resolve_local_ref(root, ref_str) else {
             return false;
         };
-        if !validate_node(root, target, instance) {
+        if !validate_node(root, target, instance, enforce_suite) {
+            return false;
+        }
+        if let Some(suite) = enforce_suite
+            && !check_suite_common_ref(ref_str, instance, suite)
+        {
             return false;
         }
     }
@@ -159,7 +212,10 @@ fn validate_node(root: &Value, schema: &Value, instance: &Value) -> bool {
         let Some(arr) = all_of.as_array() else {
             return false;
         };
-        if !arr.iter().all(|sub| validate_node(root, sub, instance)) {
+        if !arr
+            .iter()
+            .all(|sub| validate_node(root, sub, instance, enforce_suite))
+        {
             return false;
         }
     }
@@ -168,7 +224,10 @@ fn validate_node(root: &Value, schema: &Value, instance: &Value) -> bool {
         let Some(arr) = any_of.as_array() else {
             return false;
         };
-        if !arr.iter().any(|sub| validate_node(root, sub, instance)) {
+        if !arr
+            .iter()
+            .any(|sub| validate_node(root, sub, instance, enforce_suite))
+        {
             return false;
         }
     }
@@ -179,7 +238,7 @@ fn validate_node(root: &Value, schema: &Value, instance: &Value) -> bool {
         };
         let matches = arr
             .iter()
-            .filter(|sub| validate_node(root, sub, instance))
+            .filter(|sub| validate_node(root, sub, instance, enforce_suite))
             .count();
         if matches != 1 {
             return false;
@@ -187,14 +246,14 @@ fn validate_node(root: &Value, schema: &Value, instance: &Value) -> bool {
     }
 
     if let Some(if_schema) = smap.get("if") {
-        if validate_node(root, if_schema, instance) {
+        if validate_node(root, if_schema, instance, enforce_suite) {
             if let Some(then_schema) = smap.get("then")
-                && !validate_node(root, then_schema, instance)
+                && !validate_node(root, then_schema, instance, enforce_suite)
             {
                 return false;
             }
         } else if let Some(else_schema) = smap.get("else")
-            && !validate_node(root, else_schema, instance)
+            && !validate_node(root, else_schema, instance, enforce_suite)
         {
             return false;
         }
@@ -255,7 +314,7 @@ fn validate_node(root: &Value, schema: &Value, instance: &Value) -> bool {
         }
         if let Some(items_schema) = smap.get("items") {
             for item in items_arr {
-                if !validate_node(root, items_schema, item) {
+                if !validate_node(root, items_schema, item, enforce_suite) {
                     return false;
                 }
             }
@@ -295,7 +354,12 @@ fn validate_node(root: &Value, schema: &Value, instance: &Value) -> bool {
         }
         if let Some(prop_names_schema) = smap.get("propertyNames") {
             for k in obj.keys() {
-                if !validate_node(root, prop_names_schema, &Value::String(k.clone())) {
+                if !validate_node(
+                    root,
+                    prop_names_schema,
+                    &Value::String(k.clone()),
+                    enforce_suite,
+                ) {
                     return false;
                 }
             }
@@ -304,7 +368,7 @@ fn validate_node(root: &Value, schema: &Value, instance: &Value) -> bool {
         if let Some(pmap) = props_map {
             for (k, prop_schema) in pmap {
                 if let Some(v) = obj.get(k)
-                    && !validate_node(root, prop_schema, v)
+                    && !validate_node(root, prop_schema, v, enforce_suite)
                 {
                     return false;
                 }
@@ -313,7 +377,7 @@ fn validate_node(root: &Value, schema: &Value, instance: &Value) -> bool {
         if let Some(addl) = smap.get("additionalProperties") {
             for (k, v) in obj {
                 let is_declared = props_map.is_some_and(|pm| pm.contains_key(k));
-                if !is_declared && !validate_node(root, addl, v) {
+                if !is_declared && !validate_node(root, addl, v, enforce_suite) {
                     return false;
                 }
             }
